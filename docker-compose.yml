@@ -4,9 +4,10 @@ services:
     container_name: wakeify
     restart: unless-stopped
     
-    # Load environment variables from .env file
-    env_file:
-      - .env
+    # Environment variables are set directly via 'environment:' section below
+    # If you have a .env file, you can uncomment the env_file directive:
+    # env_file:
+    #   - .env
     
     environment:
       # Spotify API Configuration (from .env file)
@@ -104,13 +105,16 @@ services:
       - ${BASE_DIR:-/data/wakeify}/scripts:${BASE_DIR:-/data/wakeify}/scripts:ro
       - ${BASE_DIR:-/data/wakeify}/tests:${BASE_DIR:-/data/wakeify}/tests:ro
       
+      # Debug-mode logs (bind-mount so container can write /data/wakeify/.cursor/debug.log)
+      - ${BASE_DIR:-/data/wakeify}/.cursor:${BASE_DIR:-/data/wakeify}/.cursor
+      
       # Configuration files
       - ${BASE_DIR:-/data/wakeify}/.env:${BASE_DIR:-/data/wakeify}/.env
     working_dir: ${BASE_DIR:-/data/wakeify}
     
     # Install system dependencies and start Wakeify
     # This command sets up SSL certificates, installs dependencies, and starts the app
-    command: ["/bin/bash", "-c", "apt-get update && apt-get install -y --no-install-recommends curl wget iputils-ping net-tools avahi-utils tzdata libnss3-tools && rm -rf /var/lib/apt/lists/* && ln -sf /usr/share/zoneinfo/${TZ:-America/New_York} /etc/localtime && echo '${TZ:-America/New_York}' > /etc/timezone && (curl -L https://github.com/FiloSottile/mkcert/releases/latest/download/mkcert-v1.4.4-linux-amd64 -o mkcert && chmod +x mkcert && mv mkcert /usr/local/bin/ || true) && mkcert -install && mkdir -p ${BASE_DIR:-/data/wakeify}/ssl && cd ${BASE_DIR:-/data/wakeify}/ssl && (mkcert srv.local ${CONTAINER_IP:-192.168.1.11} 2>/dev/null || echo 'Certificate already exists') && (if [ ! -f srv.local.pem ]; then mv srv.local+1.pem srv.local.pem; mv srv.local+1-key.pem srv.local-key.pem 2>/dev/null || true; fi) && cp -f srv.local.pem ${CONTAINER_IP:-192.168.1.11}.pem 2>/dev/null || true && cp -f srv.local-key.pem ${CONTAINER_IP:-192.168.1.11}-key.pem 2>/dev/null || true && python3 -m pip install --no-cache-dir -r ${BASE_DIR:-/data/wakeify}/app/requirements.txt && python3 -m pip install --no-cache-dir ${BASE_DIR:-/data/wakeify}/playback && mkdir -p ${BASE_DIR:-/data/wakeify}/data ${BASE_DIR:-/data/wakeify}/logs && cd ${BASE_DIR:-/data/wakeify}/app && python3 main.py"]
+    command: ["/bin/bash", "-c", "apt-get update && apt-get install -y --no-install-recommends curl wget iputils-ping net-tools avahi-utils tzdata libnss3-tools && rm -rf /var/lib/apt/lists/* && ln -sf /usr/share/zoneinfo/${TZ:-America/New_York} /etc/localtime && echo '${TZ:-America/New_York}' > /etc/timezone && (curl -L https://github.com/FiloSottile/mkcert/releases/latest/download/mkcert-v1.4.4-linux-amd64 -o mkcert && chmod +x mkcert && mv mkcert /usr/local/bin/ || true) && mkcert -install && mkdir -p ${BASE_DIR:-/data/wakeify}/ssl && cd ${BASE_DIR:-/data/wakeify}/ssl && (mkcert srv.local ${CONTAINER_IP:-192.168.1.11} 2>/dev/null || echo 'Certificate already exists') && (if [ ! -f srv.local.pem ]; then mv srv.local+1.pem srv.local.pem; mv srv.local+1-key.pem srv.local-key.pem 2>/dev/null || true; fi) && cp -f srv.local.pem ${CONTAINER_IP:-192.168.1.11}.pem 2>/dev/null || true && cp -f srv.local-key.pem ${CONTAINER_IP:-192.168.1.11}-key.pem 2>/dev/null || true && python3 -m pip install --no-cache-dir -r ${BASE_DIR:-/data/wakeify}/app/requirements.txt && python3 -m pip install --no-cache-dir ${BASE_DIR:-/data/wakeify}/playback && python3 -m pip uninstall -y alarm-playback && mkdir -p ${BASE_DIR:-/data/wakeify}/data ${BASE_DIR:-/data/wakeify}/logs && cd ${BASE_DIR:-/data/wakeify}/app && python3 main.py"]
     
     healthcheck:
       test: ["CMD", "curl", "-k", "-f", "https://localhost:443/health"]

@@ -16,6 +16,13 @@ from fastapi.staticfiles import StaticFiles
 import spotipy
 from spotipy.oauth2 import SpotifyOAuth
 
+# Prefer local playback package over site-packages
+import sys
+from pathlib import Path as _Path
+_LOCAL_PLAYBACK_DIR = str(_Path(__file__).resolve().parent.parent / "playback")
+if _LOCAL_PLAYBACK_DIR not in sys.path:
+    sys.path.insert(0, _LOCAL_PLAYBACK_DIR)
+
 # Monkey-patch input() to prevent interactive OAuth prompts in non-interactive environments
 # This prevents spotipy from trying to read from stdin when it can't get a token
 try:
@@ -36,6 +43,7 @@ except Exception:
 # Import the comprehensive playback engine
 from alarm_playback import AlarmPlaybackEngine
 from alarm_playback.config import AlarmPlaybackConfig, DeviceProfile
+
 
 # Import APScheduler for better scheduling
 from apscheduler.schedulers.background import BackgroundScheduler
