@@ -1,3 +1,4 @@
+import asyncio
 import os
 import json
 import logging
@@ -413,11 +414,16 @@ def save_data():
 def load_health_check_settings():
     """Load health check settings from file."""
     global health_check_settings
-    
-    if HEALTH_CHECK_SETTINGS_FILE.exists():
+
+    if HEALTH_CHECK_SETTINGS_FILE.exists() and HEALTH_CHECK_SETTINGS_FILE.stat().st_size > 0:
         try:
             with open(HEALTH_CHECK_SETTINGS_FILE, 'r') as f:
-                loaded_settings = json.load(f)
+                content = f.read().strip()
+                if not content:
+                    return
+                loaded_settings = json.loads(content)
+                if not isinstance(loaded_settings, dict):
+                    return
                 # Merge with defaults - update only the keys that exist in loaded_settings
                 for key, value in loaded_settings.items():
                     health_check_settings[key] = value

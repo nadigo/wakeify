@@ -269,10 +269,10 @@ def discover_all_connect_devices(timeout_s: float = 3.0) -> List[DiscoveryResult
     
     finally:
         if browser:
-        try:
-            browser.cancel()
-        except Exception as e:
-            logger.debug(f"ServiceBrowser cleanup (non-fatal): {e}")
+            try:
+                browser.cancel()
+            except Exception as e:
+                logger.debug(f"ServiceBrowser cleanup (non-fatal): {e}")
         if zeroconf:
             try:
                 zeroconf.close()
