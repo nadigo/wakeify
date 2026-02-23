@@ -38,35 +38,43 @@ def refresh_token_simple(token: Optional[Dict[str, Any]]) -> Optional[Dict[str, 
     if time.time() <= token.get("expires_at", 0) - 60:
         return token
     
-    try:
-        import spotipy
-        from spotipy.oauth2 import SpotifyOAuth
-        
-        # Use environment variables for Spotify credentials
-        client_id = os.getenv('SPOTIFY_CLIENT_ID')
-        client_secret = os.getenv('SPOTIFY_CLIENT_SECRET')
-        redirect_uri = os.getenv('SPOTIFY_REDIRECT_URI')
-        
-        if not all([client_id, client_secret, redirect_uri]):
-            logger.error("Missing Spotify credentials in environment variables")
-            return None
-        
-        sp_oauth = SpotifyOAuth(
-            client_id=client_id,
-            client_secret=client_secret,
-            redirect_uri=redirect_uri,
-            scope="user-read-playback-state user-modify-playback-state user-read-currently-playing playlist-read-private"
-        )
-        
-        new_token = sp_oauth.refresh_access_token(token['refresh_token'])
-        
-        # Save the refreshed token
-        save_token_simple(new_token)
-        return new_token
-        
-    except Exception as e:
-        logger.error(f"Failed to refresh token: {e}")
+    import spotipy
+    from spotipy.oauth2 import SpotifyOAuth
+
+    client_id = os.getenv('SPOTIFY_CLIENT_ID')
+    client_secret = os.getenv('SPOTIFY_CLIENT_SECRET')
+    redirect_uri = os.getenv('SPOTIFY_REDIRECT_URI')
+
+    if not all([client_id, client_secret, redirect_uri]):
+        logger.error("Missing Spotify credentials in environment variables")
         return None
+
+    sp_oauth = SpotifyOAuth(
+        client_id=client_id,
+        client_secret=client_secret,
+        redirect_uri=redirect_uri,
+        scope="user-read-playback-state user-modify-playback-state user-read-currently-playing playlist-read-private"
+    )
+
+    last_error = None
+    for attempt in range(3):
+        try:
+            new_token = sp_oauth.refresh_access_token(token['refresh_token'])
+            if new_token:
+                save_token_simple(new_token)
+                return new_token
+        except Exception as e:
+            last_error = e
+            err_str = str(e).lower()
+            is_auth_error = "401" in err_str or "invalid_grant" in err_str or "invalid_client" in err_str
+            is_retryable = "timeout" in err_str or "connection" in err_str or "429" in err_str
+            if is_auth_error or not is_retryable or attempt >= 2:
+                logger.error(f"Failed to refresh token: {e}")
+                return None
+            time.sleep(1.0 * (attempt + 1))
+
+    logger.error(f"Failed to refresh token after 3 attempts: {last_error}")
+    return None
 
 def save_token_simple(token: Dict[str, Any]) -> None:
     """Save token to file"""

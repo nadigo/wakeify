@@ -138,6 +138,8 @@ class TokenManager:
             token_file = self._token_file_path()
             if token_file.exists():
                 token_data = json.loads(token_file.read_text())
+                if not isinstance(token_data, dict):
+                    return None
                 if token_data.get("expires_at", 0) > time.time():
                     return token_data
                 if "refresh_token" in token_data:

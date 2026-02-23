@@ -2,11 +2,11 @@
 Configuration models for alarm playback system
 """
 
-from pydantic import BaseModel, Field
-from typing import List, Optional, Literal, Dict, Any
-import os
 import logging
-from dotenv import load_dotenv
+import os
+from typing import Any, Dict, List, Optional
+
+from pydantic import BaseModel, Field
 
 logger = logging.getLogger(__name__)
 

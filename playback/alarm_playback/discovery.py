@@ -39,8 +39,17 @@ class SpotifyConnectListener(ServiceListener):
             ip_addresses = info.parsed_addresses()
         except AttributeError:
             pass  # Older zeroconf versions may not expose parsed_addresses()
-        
-        ip = ip_addresses[0] if ip_addresses else (socket.inet_ntoa(info.addresses[0]) if info.addresses else None)
+
+        ip = None
+        if ip_addresses:
+            ip = ip_addresses[0]
+        elif info.addresses:
+            try:
+                # inet_ntoa expects IPv4 (4 bytes); IPv6 (16 bytes) raises OSError
+                addr = info.addresses[0]
+                ip = socket.inet_ntoa(addr) if len(addr) == 4 else None
+            except (OSError, IndexError, TypeError) as e:
+                logger.debug(f"Could not parse address for {name}: {e}")
         port = info.port
         cpath = None
         # Extract instance name from the service name (format: instance_name._spotify-connect._tcp.local.)
@@ -209,7 +218,7 @@ def mdns_discover_connect(instance_hint: Optional[str] = None, timeout_s: float 
             return DiscoveryResult()
     
     except Exception as e:
-        logger.error(f"mDNS discovery failed: {e}")
+        logger.error(f"mDNS discovery failed: {e}", exc_info=True)
         return DiscoveryResult()
     
     finally:
@@ -255,22 +264,20 @@ def discover_all_connect_devices(timeout_s: float = 3.0) -> List[DiscoveryResult
         return services
     
     except Exception as e:
-        logger.error(f"Full discovery failed: {e}")
-        import traceback
-        traceback.print_exc()
+        logger.error(f"Full discovery failed: {e}", exc_info=True)
         return []
     
     finally:
         if browser:
-            try:
-                browser.cancel()
-            except:
-                pass
+        try:
+            browser.cancel()
+        except Exception as e:
+            logger.debug(f"ServiceBrowser cleanup (non-fatal): {e}")
         if zeroconf:
             try:
                 zeroconf.close()
-            except:
-                pass
+            except Exception as e:
+                logger.debug(f"Zeroconf close (non-fatal): {e}")
 
 
 def resolve_service_info(service_name: str, timeout_s: float = 2.0) -> Optional[DiscoveryResult]:

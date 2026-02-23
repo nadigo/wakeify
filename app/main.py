@@ -65,7 +65,11 @@ async def lifespan(app: FastAPI):
     """Manage application lifespan events."""
     # Startup
     global scheduler, alarm_config
-    
+
+    # Add app directory to path once so device_registry and other local imports work
+    if str(APP_DIR) not in sys.path:
+        sys.path.insert(0, str(APP_DIR))
+
     logger.info("Starting Wakeify")
     load_data()
     load_health_check_settings()
@@ -73,10 +77,11 @@ async def lifespan(app: FastAPI):
     # Initialize alarm configuration
     alarm_config = AlarmPlaybackConfig()
     
-    # Initialize scheduler
-    scheduler = BackgroundScheduler(timezone='America/New_York')
+    # Initialize scheduler - use TZ env for timezone (matches container/system TZ)
+    scheduler_tz = os.getenv("TZ", "America/New_York")
+    scheduler = BackgroundScheduler(timezone=scheduler_tz)
     scheduler.start()
-    logger.info("Scheduler initialized")
+    logger.info(f"Scheduler initialized (timezone={scheduler_tz})")
     
     schedule_alarms()
     schedule_health_check()
@@ -220,36 +225,6 @@ def _validate_token_file() -> bool:
     
     return True
 
-def _is_token_expired(token_info: Optional[Dict[str, Any]], margin_seconds: int = 300) -> bool:
-    """
-    Check if token is expired or will expire within margin_seconds.
-    
-    Args:
-        token_info: Token info dict from spotipy
-        margin_seconds: Refresh if token expires within this many seconds (default 5 minutes)
-    
-    Returns:
-        True if token is expired or will expire soon, False otherwise
-    """
-    if not token_info:
-        return True
-    
-    expires_at = token_info.get('expires_at')
-    if not expires_at:
-        # If no expiration info, assume it's valid (spotipy will handle refresh)
-        return False
-    
-    current_time = time.time()
-    time_until_expiry = expires_at - current_time
-    
-    if time_until_expiry <= 0:
-        return True
-    
-    if time_until_expiry <= margin_seconds:
-        return True
-    
-    return False
-
 def _invalidate_spotify_caches():
     """Invalidate all Spotify-related caches when authentication fails."""
     global playlist_cache, playlist_cache_timestamp, device_cache, device_cache_timestamp
@@ -262,16 +237,8 @@ def _invalidate_spotify_caches():
 def _check_token_exists() -> bool:
     """
     Check if a token file exists and is valid JSON.
-    
     Trust spotipy's auth_manager to handle token refresh automatically during API calls.
-    This function only validates that we have a token file to work with.
-    
-    Returns:
-        True if token file exists and is valid JSON, False otherwise
     """
-    if not TOKEN_FILE.exists():
-        return False
-    
     return _validate_token_file()
 
 def _retry_spotify_api(func, max_retries: int = 3, base_delay: float = 1.0):
@@ -413,16 +380,20 @@ def load_data():
     if ALARMS_FILE.exists():
         try:
             with open(ALARMS_FILE, 'r') as f:
-                alarms = json.load(f)
+                data = json.load(f)
+            alarms = data if isinstance(data, list) else []
         except Exception as e:
             logger.error(f"Error loading alarms: {e}")
             alarms = []
-    
+
     # Load devices
     if DEVICES_FILE.exists():
         try:
             with open(DEVICES_FILE, 'r') as f:
-                devices = json.load(f)
+                data = json.load(f)
+            devices = data.get("devices", data) if isinstance(data, dict) else (data if isinstance(data, list) else [])
+            if not isinstance(devices, list):
+                devices = []
         except Exception as e:
             logger.error(f"Error loading devices: {e}")
             devices = []
@@ -430,6 +401,7 @@ def load_data():
 def save_data():
     """Save alarms and devices to files."""
     try:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
         with open(ALARMS_FILE, 'w') as f:
             json.dump(alarms, f, indent=2)
         with open(DEVICES_FILE, 'w') as f:
@@ -601,8 +573,6 @@ def run_health_check() -> Dict[str, Any]:
                     # Try to get friendly name if possible
                     try:
                         if alarm_config:
-                            import sys
-                            sys.path.insert(0, str(APP_DIR))
                             from device_registry import DeviceRegistry
                             device_registry = DeviceRegistry(alarm_config)
                             friendly_name = device_registry._extract_friendly_name(discovered)
@@ -825,8 +795,6 @@ def run_alarm(alarm: Dict[str, Any]) -> None:
                 # Discover all devices
                 all_devices = discover_all_connect_devices(timeout_s=3.0)
                 # Use DeviceRegistry to extract friendly names (from getInfo, then TXT, then instance_name)
-                import sys
-                sys.path.insert(0, str(APP_DIR))
                 from device_registry import DeviceRegistry
                 device_registry = DeviceRegistry(alarm_config) if alarm_config else None
                 
@@ -908,9 +876,9 @@ def run_alarm(alarm: Dict[str, Any]) -> None:
                 devices_file = str(DEVICES_FILE)
                 with open(devices_file, 'w') as f:
                     json.dump(device_data, f, indent=2)
-            except Exception:
-                pass
-        
+            except Exception as e:
+                logger.debug(f"Failed to save device profiles before alarm: {e}")
+
         # Update context URI in config
         alarm_config.context_uri = playlist_uri
         
@@ -934,9 +902,9 @@ def run_alarm(alarm: Dict[str, Any]) -> None:
             devices_file = str(DEVICES_FILE)
             with open(devices_file, 'w') as f:
                 json.dump(device_data, f, indent=2)
-        except Exception:
-            pass
-        
+        except Exception as e:
+            logger.debug(f"Failed to save device profiles after alarm: {e}")
+
         # Log results
         logger.info(
             "Alarm %s completed in %sms (branch=%s)",
@@ -1276,7 +1244,7 @@ def schedule_alarms():
                     misfire_grace_time=None  # Allow misfired alarms to run regardless of delay
                 )
         except Exception as e:
-            logger.error(f"Failed to schedule alarm {alarm_id}: {e}")
+            logger.error(f"Failed to schedule alarm {alarm_id}: {e}", exc_info=True)
 
 def stop_alarm_playback(alarm_id: str):
     """Stop playback for a specific alarm."""
@@ -1322,7 +1290,8 @@ def background_device_registration():
                         logger.warning("401 Unauthorized checking Spotify devices - token may be expired")
                         _reset_spotify_client()
                     continue
-                except Exception:
+                except Exception as e:
+                    logger.warning(f"Spotify devices fetch failed in registration thread: {e}")
                     continue
                 try:
                     
@@ -1338,11 +1307,11 @@ def background_device_registration():
                             try:
                                 from alarm_playback.fallback import _mdns_auth_user_registration
                                 _mdns_auth_user_registration(device.ip, device.name)
-                            except Exception:
-                                pass
+                            except Exception as e:
+                                logger.debug(f"mDNS auth registration failed for {device.name}: {e}")
                             
-                except Exception:
-                    pass
+                except Exception as e:
+                    logger.warning(f"Device registration loop error: {e}")
             
             time.sleep(60)  # Check every minute
             
@@ -1394,8 +1363,6 @@ def background_cache_refresh():
                         # Only call getInfo if not cached or cache expired
                         if cache_key not in friendly_name_cache:
                             try:
-                                import sys
-                                sys.path.insert(0, str(Path(__file__).parent))
                                 from device_registry import DeviceRegistry
                                 device_registry = DeviceRegistry(alarm_config)
                                 from alarm_playback.discovery import DiscoveryResult
@@ -1424,9 +1391,10 @@ def background_cache_refresh():
                                         }
                                         with open(DEVICES_FILE, 'w') as f:
                                             json.dump(device_data, f, indent=2)
-                                    except Exception:
-                                        pass
-                            except Exception:
+                                    except Exception as e:
+                                        logger.debug(f"Failed to save device profile: {e}")
+                            except Exception as e:
+                                logger.debug(f"getInfo/extract failed for {device.name}: {e}")
                                 fresh_name = device.name  # Fallback to saved name
                         
                         # Health check uses getInfo internally, but we can use a longer timeout since we're not in a hurry
@@ -1469,8 +1437,6 @@ def background_cache_refresh():
                     if not dev_name:
                         try:
                             if alarm_config:
-                                import sys
-                                sys.path.insert(0, str(APP_DIR))
                                 from device_registry import DeviceRegistry
                                 device_registry = DeviceRegistry(alarm_config)
                                 dev_name = device_registry._extract_friendly_name(dev)
@@ -1569,6 +1535,7 @@ async def home(request: Request):
     # Check for callback parameters
     connected = request.query_params.get("connected")
     error = request.query_params.get("error")
+    auth_error_msg = _auth_error_message(error, None) if error else None
     
     # Check Spotify connection status
     sp = get_spotify_client()
@@ -1586,7 +1553,7 @@ async def home(request: Request):
             "default_shuffle": DEFAULT_SHUFFLE,
             "spotify_connected": False,
             "spotify_auth_url": sp_oauth.get_authorize_url(),
-            "auth_error": error,
+            "auth_error": auth_error_msg,
             "auth_success": connected
         })
     
@@ -1659,7 +1626,7 @@ async def home(request: Request):
                 
                 mdn_device_names = set()
                 for device in mdn_result:
-                    # Discovery共同lt doesn't have is_online, check via health check
+                    # DiscoveryResult doesn't have is_online, check via health check
                     from alarm_playback.zeroconf_client import check_device_health
                     health_info = check_device_health(device.ip, device.port, device.cpath or "/", timeout_s=1.0)
                     
@@ -1667,8 +1634,6 @@ async def home(request: Request):
                     device_name = None
                     try:
                         if alarm_config:
-                            import sys
-                            sys.path.insert(0, str(APP_DIR))
                             from device_registry import DeviceRegistry
                             device_registry = DeviceRegistry(alarm_config)
                             device_name = device_registry._extract_friendly_name(device)
@@ -1846,8 +1811,6 @@ async def get_devices():
                 # Try to get fresh friendly name from getInfo (overrides saved name)
                 fresh_name = device.name  # Default to saved name
                 try:
-                    import sys
-                    sys.path.insert(0, str(APP_DIR))
                     from device_registry import DeviceRegistry
                     device_registry = DeviceRegistry(alarm_config)
                     # Create a discovery result-like object for getInfo call
@@ -1907,8 +1870,6 @@ async def get_devices():
                 dev_name = None
                 try:
                     if alarm_config:
-                        import sys
-                        sys.path.insert(0, str(APP_DIR))
                         from device_registry import DeviceRegistry
                         device_registry = DeviceRegistry(alarm_config)
                         dev_name = device_registry._extract_friendly_name(dev)
@@ -1997,8 +1958,6 @@ async def get_devices():
 async def refresh_devices():
     """Force refresh of device discovery."""
     try:
-        import sys
-        sys.path.insert(0, str(APP_DIR))
         from device_registry import DeviceRegistry
         
         if not alarm_config:
@@ -2348,6 +2307,27 @@ async def stop_current_playback():
         logger.error(f"Unexpected error stopping playback: {e}")
         raise HTTPException(status_code=500, detail=f"Failed to stop playback: {str(e)}")
 
+def _auth_error_message(spotify_error: Optional[str], exception: Optional[Exception] = None) -> str:
+    """Map Spotify/exception errors to user-friendly messages."""
+    if spotify_error:
+        msg = {
+            "access_denied": "You denied access. Click Connect again and approve the app.",
+            "invalid_grant": "Redirect URI mismatch or code expired. Ensure SPOTIFY_REDIRECT_URI in .env exactly matches your Spotify Dashboard (including https, host, port, path).",
+            "invalid_client": "Invalid Spotify app credentials. Check SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET.",
+            "invalid_scope": "Invalid permission scope requested.",
+            "no_code": "Missing authorization code. Please try connecting again.",
+            "auth_failed": "Authentication failed. Check container logs for details.",
+        }.get(spotify_error.lower(), f"Spotify error: {spotify_error}")
+        return msg
+    if exception:
+        err_str = str(exception).lower()
+        if "redirect" in err_str or "invalid_grant" in err_str or "400" in err_str:
+            return "Redirect URI mismatch. SPOTIFY_REDIRECT_URI must exactly match your Spotify Developer Dashboard (e.g. https://YOUR_IP/callback)."
+        if "401" in err_str or "invalid_client" in err_str:
+            return "Invalid app credentials. Check SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET in .env."
+    return "Authentication failed. Check container logs for details."
+
+
 @app.get("/callback")
 async def callback(request: Request):
     """Spotify OAuth callback."""
@@ -2356,7 +2336,7 @@ async def callback(request: Request):
     
     if error:
         logger.error(f"Spotify OAuth error: {error}")
-        return RedirectResponse(url="/?error=auth_failed")
+        return RedirectResponse(url=f"/?error={error}")
     
     if not code:
         logger.error("Missing authorization code in callback")
@@ -2364,11 +2344,10 @@ async def callback(request: Request):
     
     try:
         # Exchange code for token
-        # get_access_token() handles OAuth exchange and automatically saves to cache_path
-        # Spotipy manages the token file automatically via cache_path - no manual saving needed
-        # Note: get_access_token() may return just a string in future versions,
-        # but get_cached_token() always returns the full token dict
-        sp_oauth.get_access_token(code)
+        # Use check_cache=False to force using the new authorization code.
+        # Without this, spotipy would try to validate/refresh the cached token first,
+        # which fails when re-authenticating after token revocation or expiry.
+        sp_oauth.get_access_token(code, check_cache=False)
         
         # Verify token was saved by spotipy (it saves automatically to cache_path)
         token_info = sp_oauth.get_cached_token()
@@ -2387,11 +2366,19 @@ async def callback(request: Request):
             except Exception as e:
                 logger.warning(f"Could not set token file permissions: {e}")
         
+        # Reset the Spotify client so get_spotify_client() picks up the new token
+        _reset_spotify_client()
+        
         logger.info("Spotify authentication successful")
         return RedirectResponse(url="/?connected=true")
             
     except Exception as e:
-        logger.error(f"Error in Spotify callback: {e}")
+        logger.error(f"Error in Spotify callback: {e}", exc_info=True)
+        err_str = str(e).lower()
+        if "redirect" in err_str or "invalid_grant" in err_str or "400" in err_str:
+            return RedirectResponse(url="/?error=invalid_grant")
+        if "401" in err_str or "invalid_client" in err_str:
+            return RedirectResponse(url="/?error=invalid_client")
         return RedirectResponse(url="/?error=auth_failed")
 
 if __name__ == "__main__":
