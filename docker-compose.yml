@@ -140,5 +140,5 @@ networks:
     # docker network create -d macvlan \
     #   --subnet=${NETWORK_SUBNET:-192.168.1.0/24} \
     #   --gateway=${GATEWAY_IP:-192.168.1.1} \
-    #   -o parent=${NETWORK_INTERFACE:-eth0} \
+    #   -o parent=${NETWORK_INTERFACE:-enp2s0} \
     #   macvlan
