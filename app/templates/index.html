@@ -117,43 +117,6 @@
             font-size: 14px;
         }
 
-        .theme-selector {
-            display: flex;
-            align-items: center;
-            justify-content: space-between;
-            gap: 12px;
-            padding: 14px 0;
-            border-bottom: 1px solid #e5e5e7;
-        }
-
-        .theme-selector:last-child {
-            border-bottom: none;
-        }
-
-        .theme-selector label {
-            font-size: 13px;
-            text-transform: uppercase;
-            letter-spacing: 0.05em;
-            color: #86868b;
-        }
-
-        .theme-selector select {
-            flex: 1;
-            padding: 10px 12px;
-            border-radius: 8px;
-            border: 1px solid #d1d1d6;
-            background: #ffffff;
-            color: #1d1d1f;
-            font-size: 14px;
-            transition: border-color 0.2s, box-shadow 0.2s;
-        }
-
-        .theme-selector select:focus {
-            outline: none;
-            border-color: #3b82f6;
-            box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.15);
-        }
-        
         /* Active Alarms Section */
         .alarms-header {
             display: flex;
@@ -466,7 +429,49 @@
         }
         
         .status-modal {
-            max-height: 95vh;
+            max-width: 720px;
+            width: 95vw;
+            max-height: none;
+            overflow: visible;
+            overflow-y: visible;
+        }
+        .status-grid {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 20px;
+            align-items: start;
+        }
+        .status-grid .status-section {
+            min-width: 0;
+        }
+
+        /* Folder Picker - common web file manager style */
+        .folder-picker-modal { max-width: 480px; }
+        .folder-picker-breadcrumb { display: flex; align-items: center; flex-wrap: wrap; gap: 2px; padding: 8px 10px; background: #f8f9fa; border: 1px solid #e9ecef; border-radius: 6px; font-size: 13px; margin-bottom: 10px; min-height: 36px; }
+        .folder-picker-breadcrumb span { color: #6c757d; }
+        .folder-picker-breadcrumb a { color: #0d6efd; text-decoration: none; padding: 2px 6px; border-radius: 4px; }
+        .folder-picker-breadcrumb a:hover { background: #e7f1ff; }
+        .folder-picker-breadcrumb .sep { color: #adb5bd; margin: 0 2px; }
+        .folder-picker-roots { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 10px; }
+        .folder-picker-roots button { padding: 5px 10px; font-size: 12px; background: #fff; border: 1px solid #dee2e6; border-radius: 5px; cursor: pointer; color: #495057; }
+        .folder-picker-roots button:hover { background: #e9ecef; border-color: #ced4da; }
+        .folder-picker-list { max-height: 260px; overflow-y: auto; border: 1px solid #dee2e6; border-radius: 6px; background: #fff; }
+        .folder-picker-row { display: flex; align-items: center; gap: 10px; padding: 8px 12px; cursor: pointer; font-size: 13px; border-bottom: 1px solid #f1f3f5; transition: background 0.15s; }
+        .folder-picker-row:last-child { border-bottom: none; }
+        .folder-picker-row:hover { background: #f8f9fa; }
+        .folder-picker-row .icon { font-size: 16px; width: 24px; text-align: center; color: #ffc107; }
+        .folder-picker-row.parent .icon { color: #0d6efd; }
+        .folder-picker-footer { display: flex; gap: 8px; justify-content: flex-end; margin-top: 12px; padding-top: 12px; border-top: 1px solid #e9ecef; }
+        .folder-picker-footer button { padding: 6px 16px; font-size: 13px; border-radius: 5px; cursor: pointer; font-weight: 500; }
+        .folder-picker-footer .btn-cancel { background: #fff; border: 1px solid #dee2e6; color: #495057; }
+        .folder-picker-footer .btn-select { background: #0d6efd; border: none; color: #fff; }
+        .folder-picker-footer .btn-select:hover { background: #0b5ed7; }
+        .folder-picker-path-row { margin-bottom: 8px; }
+        .folder-picker-path-row input { width: 100%; padding: 6px 10px; font-size: 13px; font-family: ui-monospace, monospace; border: 1px solid #dee2e6; border-radius: 5px; }
+        .folder-picker-path-row input:focus { outline: none; border-color: #0d6efd; box-shadow: 0 0 0 2px rgba(13,110,253,0.25); }
+
+        @media (max-width: 600px) {
+            .status-grid { grid-template-columns: 1fr; }
         }
         
         .modal-header {
@@ -897,6 +902,312 @@
             const modal = document.getElementById('statusModal');
             modal.classList.add('active');
             loadHealthCheckStatusForSystemStatus();
+            loadLocalBackupSettings();
+        }
+
+        async function updateLocalBackupUI() {
+            const enabled = document.getElementById('localBackupEnabled')?.checked;
+            const section = document.getElementById('localBackupSettings');
+            const summaryEl = document.getElementById('localBackupSummary');
+            if (section) section.style.display = enabled ? 'block' : 'none';
+            if (!enabled) {
+                document.getElementById('localBackupFolder').value = '';
+                const devSel = document.getElementById('localBackupDevice');
+                if (devSel) devSel.value = '';
+                document.getElementById('localBackupVolume').value = '30';
+                if (summaryEl) summaryEl.innerHTML = '<span style="color: #86868b;">Disabled</span>';
+                try {
+                    const form = new FormData();
+                    form.append('enabled', 'false');
+                    form.append('folder', '');
+                    form.append('volume', '30');
+                    form.append('device_name', '');
+                    form.append('device_ip', '');
+                    await fetch('/api/settings/local-backup', { method: 'POST', body: form });
+                } catch (e) {
+                    console.error('Failed to clear local backup settings', e);
+                }
+            }
+        }
+
+        async function loadLocalBackupSettings() {
+            try {
+                const response = await fetch('/api/settings/local-backup');
+                const settings = await response.json();
+                const enabledEl = document.getElementById('localBackupEnabled');
+                const folderEl = document.getElementById('localBackupFolder');
+                const volumeEl = document.getElementById('localBackupVolume');
+                const hintEl = document.getElementById('localBackupFolderHint');
+                if (!enabledEl || !folderEl) return;
+
+                enabledEl.checked = settings.enabled || false;
+                folderEl.value = settings.folder || '';
+                if (volumeEl) volumeEl.value = settings.volume ?? 30;
+                updateLocalBackupUI();
+                if (settings.enabled) loadAirPlayDevices().then(() => {
+                    const devSel = document.getElementById('localBackupDevice');
+                    if (devSel && settings.device_name) {
+                        const target = settings.device_ip ? `${settings.device_name}|${settings.device_ip}` : settings.device_name;
+                        for (let i = 0; i < devSel.options.length; i++) {
+                            if (devSel.options[i].value === target || devSel.options[i].value.startsWith(settings.device_name + '|')) {
+                                devSel.value = devSel.options[i].value;
+                                break;
+                            }
+                        }
+                    }
+                });
+
+                if (hintEl) {
+                    if (settings.enabled) {
+                        if (settings.folder_ok) {
+                            hintEl.textContent = `OK: ${settings.file_count || 0} playable files found`;
+                            hintEl.style.color = '#065f46';
+                        } else {
+                            hintEl.textContent = 'Folder not found / not accessible';
+                            hintEl.style.color = '#991b1b';
+                        }
+                    } else {
+                        hintEl.textContent = '';
+                        hintEl.style.color = '#86868b';
+                    }
+                }
+                const summaryEl = document.getElementById('localBackupSummary');
+                if (summaryEl) {
+                    if (!settings.enabled) {
+                        summaryEl.innerHTML = '<span style="color: #86868b;">Disabled</span>';
+                    } else {
+                        const folder = settings.folder || '—';
+                        const device = settings.device_name ? (settings.device_ip ? `${settings.device_name} (${settings.device_ip})` : settings.device_name) : '—';
+                        const vol = settings.volume ?? 30;
+                        summaryEl.innerHTML = `<strong>Folder:</strong> ${escapeHtml(folder)}<br><strong>Device:</strong> ${escapeHtml(device)}<br><strong>Volume:</strong> ${vol}%`;
+                    }
+                }
+            } catch (e) {
+                console.error('Failed to load local backup settings', e);
+            }
+        }
+
+        let _folderPickerCurrentPath = '/';
+
+        async function openFolderPicker() {
+            const modal = document.getElementById('folderPickerModal');
+            const input = document.getElementById('localBackupFolder');
+            if (!modal) return;
+            _folderPickerCurrentPath = (input?.value || '').trim() || '/';
+            modal.classList.add('active');
+            try {
+                await loadFolderBrowser(_folderPickerCurrentPath);
+            } catch (e) {
+                document.getElementById('folderPickerList').innerHTML = '<div style="padding: 12px; color: #991b1b;">' + (e?.message || 'Error') + '. You can type the path in the folder field.</div>';
+            }
+        }
+
+        function closeFolderPicker(e) {
+            if (e && e.target !== e.currentTarget) return;
+            document.getElementById('folderPickerModal').classList.remove('active');
+        }
+
+        function folderPickerGoToPath() {
+            const input = document.getElementById('folderPickerPath');
+            const path = (input?.value || '').trim() || '/';
+            loadFolderBrowser(path);
+        }
+
+        function buildBreadcrumb(path) {
+            const bc = document.getElementById('folderPickerBreadcrumb');
+            if (!bc) return;
+            const parts = path.split('/').filter(Boolean);
+            let html = '';
+            let acc = '';
+            parts.forEach((p, i) => {
+                if (i > 0) html += '<span class="sep">/</span>';
+                acc = (acc ? acc + '/' : '/') + p;
+                const safePath = acc.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+                html += `<a href="#" onclick="loadFolderBrowser('${safePath}'); return false;">${escapeHtml(p)}</a>`;
+            });
+            if (parts.length === 0) html = '<a href="#" onclick="loadFolderBrowser(\'/\'); return false;">Root</a>';
+            bc.innerHTML = html || '<span>/</span>';
+        }
+
+        async function loadFolderBrowser(path) {
+            const listEl = document.getElementById('folderPickerList');
+            const pathInput = document.getElementById('folderPickerPath');
+            const rootsEl = document.getElementById('folderPickerRoots');
+            if (!listEl || !pathInput || !rootsEl) return;
+            listEl.innerHTML = '<div class="folder-picker-row" style="color:#6c757d;cursor:default;">Loading...</div>';
+            try {
+                const base = (path || '/').trim() || '/';
+                const url = (window.BASE_URL || '') + '/api/local-backup/browse?path=' + encodeURIComponent(base);
+                const res = await fetch(url);
+                let data;
+                try {
+                    data = await res.json();
+                } catch (_) {
+                    data = { detail: res.statusText || 'Request failed' };
+                }
+                if (!res.ok) {
+                    if (res.status === 404 && base !== '/' && base !== '/media') {
+                        return loadFolderBrowser('/');
+                    }
+                    throw new Error(data.detail || (typeof data === 'string' ? data : 'Failed'));
+                }
+                _folderPickerCurrentPath = data.path;
+                pathInput.value = data.path;
+                buildBreadcrumb(data.path);
+                rootsEl.innerHTML = '';
+                (data.roots || []).forEach(r => {
+                    const btn = document.createElement('button');
+                    btn.type = 'button';
+                    btn.textContent = r.name;
+                    btn.onclick = () => loadFolderBrowser(r.path);
+                    rootsEl.appendChild(btn);
+                });
+                listEl.innerHTML = '';
+                const roots = ['/media', '/mnt', '/data', '/home', '/'];
+                const atRoot = roots.includes(data.path);
+                if (data.dirs && data.dirs.length > 0) {
+                    if (!atRoot) {
+                        const parent = data.path.replace(/\/[^/]+$/, '') || '/';
+                        const row = document.createElement('div');
+                        row.className = 'folder-picker-row parent';
+                        row.onclick = () => loadFolderBrowser(parent);
+                        row.innerHTML = '<span class="icon">↩</span><span>Parent folder</span>';
+                        listEl.appendChild(row);
+                    }
+                    data.dirs.forEach(d => {
+                        const row = document.createElement('div');
+                        row.className = 'folder-picker-row';
+                        row.onclick = () => loadFolderBrowser(d.path);
+                        row.innerHTML = `<span class="icon">📁</span><span>${escapeHtml(d.name)}</span>`;
+                        listEl.appendChild(row);
+                    });
+                } else {
+                    listEl.innerHTML = '<div class="folder-picker-row" style="color:#6c757d;cursor:default;">No subfolders</div>';
+                }
+            } catch (e) {
+                listEl.innerHTML = '<div class="folder-picker-row" style="color:#dc3545;cursor:default;">' + escapeHtml(e.message || 'Error') + '</div>';
+            }
+        }
+        function escapeHtml(s) {
+            const d = document.createElement('div');
+            d.textContent = s;
+            return d.innerHTML;
+        }
+
+        function selectCurrentFolder() {
+            const input = document.getElementById('localBackupFolder');
+            if (input) input.value = _folderPickerCurrentPath;
+            closeFolderPicker();
+        }
+
+        async function saveLocalBackupSettings() {
+            const enabled = document.getElementById('localBackupEnabled')?.checked;
+            const folder = document.getElementById('localBackupFolder')?.value || '';
+            const volume = parseInt(document.getElementById('localBackupVolume')?.value || '30', 10) || 30;
+            const devVal = (document.getElementById('localBackupDevice')?.value || '').trim();
+            let device_name = '', device_ip = '';
+            if (devVal && devVal.includes('|')) {
+                const [n, i] = devVal.split('|');
+                device_name = n || '';
+                device_ip = i || '';
+            } else if (devVal) {
+                device_name = devVal;
+            }
+            try {
+                const form = new FormData();
+                form.append('enabled', enabled ? 'true' : 'false');
+                form.append('folder', folder);
+                form.append('volume', Math.max(0, Math.min(100, volume)));
+                form.append('device_name', device_name);
+                form.append('device_ip', device_ip);
+                const res = await fetch('/api/settings/local-backup', { method: 'POST', body: form });
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok) {
+                    alert(data.detail || 'Failed to save Local backup settings');
+                    return;
+                }
+                await loadLocalBackupSettings();
+                alert('Local backup settings saved');
+            } catch (e) {
+                alert('Failed to save Local backup settings: ' + e.message);
+            }
+        }
+
+        async function loadAirPlayDevices() {
+            const sel = document.getElementById('localBackupDevice');
+            if (!sel) return;
+            const prev = sel.value;
+            sel.innerHTML = '<option value="">Scanning...</option>';
+            sel.disabled = true;
+            try {
+                const res = await fetch('/api/local-backup/discover');
+                const data = await res.json().catch(() => ({}));
+                sel.innerHTML = '<option value="">Select AirPlay device...</option>';
+                if (data.devices && data.devices.length > 0) {
+                    data.devices.forEach(d => {
+                        const opt = document.createElement('option');
+                        opt.value = `${d.name}|${d.address}`;
+                        opt.textContent = `${d.name} (${d.address})`;
+                        sel.appendChild(opt);
+                    });
+                    if (prev) sel.value = prev;
+                } else {
+                    const opt = document.createElement('option');
+                    opt.value = '';
+                    opt.textContent = data.error ? `Error: ${data.error}` : 'No AirPlay devices found';
+                    sel.appendChild(opt);
+                }
+            } catch (e) {
+                sel.innerHTML = '<option value="">Error loading</option>';
+            }
+            sel.disabled = false;
+        }
+
+        async function localBackupTestPlay() {
+            let device = '', ip = '';
+            const val = (document.getElementById('localBackupDevice')?.value || '').trim();
+            if (val && val.includes('|')) {
+                [device, ip] = val.split('|');
+            }
+            if (!device) {
+                try {
+                    const res = await fetch('/api/settings/local-backup');
+                    const s = await res.json();
+                    device = (s.device_name || '').trim();
+                    ip = (s.device_ip || '').trim();
+                } catch (_) {}
+            }
+            const volume = parseInt(document.getElementById('localBackupVolume')?.value || '30', 10) || 30;
+            if (!device) {
+                alert('Select an AirPlay device first (click Refresh to scan, or save your device in settings)');
+                return;
+            }
+            try {
+                const url = `/api/local-backup/test-play?device_name=${encodeURIComponent(device)}&device_ip=${encodeURIComponent(ip)}&stop_in_minutes=5&volume=${volume}`;
+                const res = await fetch(url);
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok) {
+                    alert(data.detail?.error || data.detail || 'Failed to start playback');
+                    return;
+                }
+                alert('Playback started. Use Stop to end.');
+            } catch (e) {
+                alert('Failed: ' + e.message);
+            }
+        }
+
+        async function localBackupTestStop() {
+            try {
+                const res = await fetch('/api/airplay/bridge/stop', { method: 'POST' });
+                const data = await res.json().catch(() => ({}));
+                if (res.ok) {
+                    alert('Playback stopped');
+                } else {
+                    alert(data.detail || 'Failed to stop');
+                }
+            } catch (e) {
+                alert('Failed: ' + e.message);
+            }
         }
         
         async function loadHealthCheckStatusForSystemStatus() {
@@ -990,16 +1301,6 @@
         }
 
         document.addEventListener('DOMContentLoaded', () => {
-            const uiThemeSelector = document.getElementById('ui-theme-selector');
-            if (uiThemeSelector) {
-                uiThemeSelector.addEventListener('change', (event) => {
-                    const view = event.target.value;
-                    const target = view === 'aurora' ? '/aurora' : '/';
-                    window.location.href = target;
-                });
-            }
-            
-            // Load health check alert banner on page load
             loadHealthCheckAlert();
         });
         
@@ -1036,14 +1337,8 @@
                 <button class="modal-close" onclick="closeStatusPanel()">✕</button>
             </div>
             
-        <div class="theme-selector">
-            <label for="ui-theme-selector">UI Theme</label>
-            <select id="ui-theme-selector">
-                <option value="basic" {% if active_view == 'classic' %}selected{% endif %}>Basic</option>
-                <option value="aurora" {% if active_view == 'aurora' %}selected{% endif %} disabled>Aurora (Coming Soon)</option>
-            </select>
-        </div>
-            
+        <div class="status-grid">
+            <div>
             <!-- Connection Status -->
             <div class="status-section">
                 <div class="status-item">
@@ -1077,6 +1372,70 @@
                     <div style="color: #86868b;">Loading...</div>
                 </div>
             </div>
+
+            <!-- Alarms Info -->
+            <div class="status-section">
+                <div style="display: flex; align-items: center; justify-content: space-between;">
+                    <span style="font-size: 13px; color: #86868b;">⏰ Alarms: <strong>{{ alarms|length }}</strong></span>
+                    {% if alarms|length > 0 %}
+                    <button class="icon-btn" onclick="clearAllAlarms()" title="Clear all">
+                        <svg viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path d="M6 19c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z"/>
+                    </button>
+                    {% endif %}
+                </div>
+            </div>
+            </div>
+            <div>
+            <!-- Alarm fallback -->
+            <div class="status-section">
+                <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px;">
+                    <span style="font-size: 13px; color: #86868b; font-weight: 500;">Alarm fallback</span>
+                </div>
+                <label style="display: flex; align-items: center; gap: 8px; margin-bottom: 6px; font-size: 13px; color: #1d1d1f; cursor: pointer;">
+                    <input type="checkbox" id="localBackupEnabled" onchange="updateLocalBackupUI()">
+                    <span style="font-weight: 600;">Enable Local backup fallback</span>
+                </label>
+                <div style="font-size: 12px; color: #86868b; margin-bottom: 10px; line-height: 1.5;">
+                    If an alarm fails (Spotify or speaker issues), Wakeify will shuffle and play files from this folder via local fallback protocols.
+                </div>
+                <div id="localBackupSummary" style="font-size: 12px; color: #1d1d1f; margin-bottom: 10px; padding: 8px 10px; background: #f5f5f7; border-radius: 6px; line-height: 1.5;">
+                    <span style="color: #86868b;">Loading...</span>
+                </div>
+                <div id="localBackupSettings" style="display: none; margin-left: 0; font-size: 13px; color: #1d1d1f;">
+                        <div style="margin-bottom: 10px;">
+                            <label style="display: block; margin-bottom: 6px; font-weight: 500;">Music folder</label>
+                            <div style="display: flex; gap: 8px;">
+                                <input type="text" id="localBackupFolder" placeholder="/media/Music/..." style="flex: 1; padding: 10px 12px; font-size: 14px; border: 1px solid #d1d1d6; border-radius: 6px; font-family: ui-monospace, monospace;">
+                                <button type="button" onclick="openFolderPicker()" style="padding: 6px 12px; font-size: 13px; background: #0a84ff; color: white; border: none; border-radius: 6px; cursor: pointer; font-weight: 500;">Choose folder</button>
+                            </div>
+                            <div id="localBackupFolderHint" style="margin-top: 6px; font-size: 12px; color: #86868b;"></div>
+                        </div>
+                        <div style="margin-bottom: 10px;">
+                            <label style="display: block; margin-bottom: 6px; font-weight: 500;">Backup device</label>
+                            <div style="display: flex; gap: 8px; align-items: center;">
+                                <select id="localBackupDevice" style="flex: 1; min-width: 120px; padding: 6px 10px; font-size: 13px; border: 1px solid #d1d1d6; border-radius: 6px;">
+                                    <option value="">Select AirPlay device...</option>
+                                </select>
+                                <button type="button" onclick="loadAirPlayDevices()" style="padding: 6px 10px; font-size: 12px; background: #e5e5ea; color: #1d1d1f; border: none; border-radius: 6px; cursor: pointer;">Refresh</button>
+                            </div>
+                            <div style="font-size: 12px; color: #86868b; margin-top: 4px;">Device used when alarm fails. IP auto-detected.</div>
+                        </div>
+                        <div style="margin-bottom: 10px;">
+                            <label style="display: block; margin-bottom: 6px; font-weight: 500;">Volume (0–100)</label>
+                            <input type="number" id="localBackupVolume" min="0" max="100" value="30" style="width: 80px; padding: 8px; border: 1px solid #d1d1d6; border-radius: 6px;">
+                        </div>
+                        <button onclick="saveLocalBackupSettings()" style="width: 100%; padding: 10px; background: #10b981; color: white; border: none; border-radius: 6px; cursor: pointer; font-weight: 500;">
+                            Save Local backup
+                        </button>
+                        <div style="margin-top: 16px; padding-top: 12px; border-top: 1px solid #e5e5ea;">
+                            <div style="font-weight: 500; margin-bottom: 8px;">Test</div>
+                            <div style="display: flex; gap: 8px;">
+                                <button onclick="localBackupTestPlay()" style="padding: 6px 14px; font-size: 13px; background: #0a84ff; color: white; border: none; border-radius: 6px; cursor: pointer; font-weight: 500;">▶ Play</button>
+                                <button onclick="localBackupTestStop()" style="padding: 6px 14px; font-size: 13px; background: #ff3b30; color: white; border: none; border-radius: 6px; cursor: pointer; font-weight: 500;">⏹ Stop</button>
+                            </div>
+                        </div>
+                </div>
+            </div>
             
             <!-- Speakers Info -->
             <div class="status-section">
@@ -1099,16 +1458,28 @@
                     {% endfor %}
                 </div>
             </div>
-            
-            <!-- Alarms Info -->
-            <div class="status-section">
-                <div style="display: flex; align-items: center; justify-content: space-between;">
-                    <span style="font-size: 13px; color: #86868b;">⏰ Alarms: <strong>{{ alarms|length }}</strong></span>
-                    {% if alarms|length > 0 %}
-                    <button class="icon-btn" onclick="clearAllAlarms()" title="Clear all">
-                        <svg viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path d="M6 19c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z"/></svg>
-                    </button>
-                    {% endif %}
+            </div>
+        </div>
+        </div>
+    </div>
+    
+    <!-- Folder Picker Modal - common web file manager style -->
+    <div id="folderPickerModal" class="modal-overlay" onclick="closeFolderPicker(event)" style="z-index: 1001;">
+        <div class="modal-content status-modal folder-picker-modal" onclick="event.stopPropagation()">
+            <div class="modal-header" style="padding: 12px 16px; border-bottom: 1px solid #e9ecef;">
+                <h2 class="modal-title" style="font-size: 15px; font-weight: 600;">Choose folder</h2>
+                <button class="modal-close" onclick="closeFolderPicker()">✕</button>
+            </div>
+            <div style="padding: 16px;">
+                <div class="folder-picker-breadcrumb" id="folderPickerBreadcrumb"></div>
+                <div class="folder-picker-path-row" style="margin-bottom: 10px;">
+                    <input type="text" id="folderPickerPath" placeholder="Or type path: /media/Music/..." onkeydown="if(event.key==='Enter')folderPickerGoToPath()">
+                </div>
+                <div class="folder-picker-roots" id="folderPickerRoots"></div>
+                <div class="folder-picker-list" id="folderPickerList"></div>
+                <div class="folder-picker-footer">
+                    <button type="button" class="btn-cancel" onclick="closeFolderPicker()">Cancel</button>
+                    <button type="button" class="btn-select" onclick="selectCurrentFolder()">Select folder</button>
                 </div>
             </div>
         </div>
@@ -1358,9 +1729,7 @@
                     method: 'POST'
                 });
                 
-                // Check if response is OK
                 if (!response.ok) {
-                    // Try to get error message from response
                     let errorMessage = 'Unknown error';
                     try {
                         const errorData = await response.json();
@@ -1386,9 +1755,9 @@
                         }
                     }
                     alert(message);
-                    loadHealthCheckSettings(); // Reload to show updated status
-                    loadHealthCheckAlert(); // Update alert banner
-                    loadHealthCheckStatusForSystemStatus(); // Update system status display
+                    loadHealthCheckSettings();
+                    loadHealthCheckAlert();
+                    loadHealthCheckStatusForSystemStatus();
                 } else {
                     alert('Health check failed: ' + (result.error || result.detail || 'Unknown error'));
                 }

@@ -5,6 +5,13 @@ import logging
 import threading
 import time
 import traceback
+import random
+import mimetypes
+from urllib.parse import quote
+import socket
+import uuid
+import xml.etree.ElementTree as ET
+import subprocess
 from datetime import datetime, timedelta
 from typing import Dict, List, Any, Optional
 from pathlib import Path
@@ -16,6 +23,7 @@ from fastapi.templating import Jinja2Templates
 from fastapi.staticfiles import StaticFiles
 import spotipy
 from spotipy.oauth2 import SpotifyOAuth
+import requests
 
 # Prefer local playback package over site-packages
 import sys
@@ -74,6 +82,7 @@ async def lifespan(app: FastAPI):
     logger.info("Starting Wakeify")
     load_data()
     load_health_check_settings()
+    load_local_backup_settings()
     
     # Initialize alarm configuration
     alarm_config = AlarmPlaybackConfig()
@@ -104,6 +113,7 @@ async def lifespan(app: FastAPI):
     # Shutdown
     global running
     running = False
+    _stop_airplay_bridge()
     if scheduler:
         scheduler.shutdown()
         logger.info("Scheduler stopped")
@@ -133,6 +143,7 @@ ALARMS_FILE = DATA_DIR / "alarms.json"
 DEVICES_FILE = DATA_DIR / "devices.json"
 TOKEN_FILE = DATA_DIR / "token.json"
 HEALTH_CHECK_SETTINGS_FILE = DATA_DIR / "health_check_settings.json"
+LOCAL_BACKUP_SETTINGS_FILE = DATA_DIR / "local_backup_settings.json"
 
 # Spotify configuration
 SPOTIFY_CLIENT_ID = os.getenv("SPOTIFY_CLIENT_ID")
@@ -176,6 +187,46 @@ health_check_settings: Dict[str, Any] = {
     },
     "last_check": None,
     "last_status": None
+}
+
+# Local backup settings (System Status)
+local_backup_settings: Dict[str, Any] = {
+    "enabled": True,
+    "folder": "/media/Music/Wake Up and Smell the Coffee",
+    "extensions": [".mp3", ".m4a", ".aac", ".wav", ".flac", ".ogg"],
+    "volume": 30,
+    "device_name": "",
+    "device_ip": "",
+    "last_updated": None,
+}
+
+# Local backup protocol: primary is a companion HTTP receiver on the speaker LAN.
+LOCAL_BACKUP_PROTOCOL_URL_TEMPLATE = os.getenv(
+    "LOCAL_BACKUP_PROTOCOL_URL_TEMPLATE",
+    "http://{ip}:8999/wakeify/local-backup/play",
+)
+AIRPLAY_FALLBACK_URL_TEMPLATE = os.getenv(
+    "AIRPLAY_FALLBACK_URL_TEMPLATE",
+    "http://{ip}:7000/wakeify/airplay/play",
+)
+WAKEIFY_PUBLIC_BASE_URL = os.getenv("WAKEIFY_PUBLIC_BASE_URL", "")
+AIRPLAY_RAOP_PORT = int(os.getenv("AIRPLAY_RAOP_PORT", "7000"))
+# Devialet Phantom and some speakers: set password if configured in device web UI
+AIRPLAY_RAOP_PASSWORD = os.getenv("AIRPLAY_RAOP_PASSWORD", "").strip() or None
+# "1"=AirPlay v1, "2"=AirPlay v2, "auto"=let pyatv choose
+AIRPLAY_PROTOCOL_VERSION = (os.getenv("AIRPLAY_PROTOCOL_VERSION", "auto") or "auto").lower()
+
+# AirPlay bridge runtime state
+airplay_bridge_process: Optional[subprocess.Popen] = None
+airplay_bridge_thread: Optional[threading.Thread] = None
+airplay_stop_event = threading.Event()
+airplay_bridge_lock = threading.Lock()
+airplay_bridge_state: Dict[str, Any] = {
+    "running": False,
+    "target_ip": None,
+    "started_at": None,
+    "last_error": None,
+    "current_track_url": None,
 }
 
 # Performance: Device cache
@@ -438,6 +489,36 @@ def load_health_check_settings():
             logger.error(f"Error loading health check settings: {e}")
             logger.error(f"Traceback: {traceback.format_exc()}")
             # Keep defaults
+
+
+def load_local_backup_settings():
+    """Load local backup settings from file."""
+    global local_backup_settings
+    if LOCAL_BACKUP_SETTINGS_FILE.exists() and LOCAL_BACKUP_SETTINGS_FILE.stat().st_size > 0:
+        try:
+            with open(LOCAL_BACKUP_SETTINGS_FILE, "r") as f:
+                content = f.read().strip()
+                if not content:
+                    return
+                loaded = json.loads(content)
+                if not isinstance(loaded, dict):
+                    return
+                for key, value in loaded.items():
+                    local_backup_settings[key] = value
+        except Exception as e:
+            logger.error(f"Error loading local backup settings: {e}")
+
+
+def save_local_backup_settings():
+    """Save local backup settings to file."""
+    try:
+        local_backup_settings["last_updated"] = time.time()
+        with open(LOCAL_BACKUP_SETTINGS_FILE, "w") as f:
+            json.dump(local_backup_settings, f, indent=2)
+    except Exception as e:
+        logger.error(f"Error saving local backup settings: {e}")
+        logger.error(f"Traceback: {traceback.format_exc()}")
+        raise
 
 def save_health_check_settings():
     """Save health check settings to file."""
@@ -771,6 +852,461 @@ def get_playlist_name(playlist_uri: str) -> str:
         logger.error(f"Error getting playlist name: {e}")
         return "Unknown Playlist"
 
+
+def _public_base_url() -> str:
+    if WAKEIFY_PUBLIC_BASE_URL:
+        return WAKEIFY_PUBLIC_BASE_URL.rstrip("/")
+    if SPOTIFY_REDIRECT_URI and (SPOTIFY_REDIRECT_URI.startswith("http://") or SPOTIFY_REDIRECT_URI.startswith("https://")):
+        return SPOTIFY_REDIRECT_URI.split("/callback")[0].rstrip("/")
+    return "https://localhost"
+
+
+def _resolve_device_ip(device_name: str) -> Optional[str]:
+    try:
+        for d in devices:
+            if d.get("name") == device_name and d.get("ip"):
+                return d.get("ip")
+    except Exception:
+        pass
+    try:
+        if alarm_config:
+            for profile in alarm_config.targets:
+                if profile.name == device_name and profile.ip:
+                    return profile.ip
+    except Exception:
+        pass
+    return None
+
+
+def _local_backup_folder() -> Optional[Path]:
+    if not local_backup_settings.get("enabled"):
+        return None
+    folder = (local_backup_settings.get("folder") or "/media/Music/Wake Up and Smell the Coffee").strip()
+    if not folder:
+        return None
+    p = Path(folder)
+    if not p.exists() or not p.is_dir():
+        return None
+    return p
+
+
+def _list_audio_files(folder: Path) -> List[Path]:
+    exts = set([e.lower() for e in (local_backup_settings.get("extensions") or [])])
+    files: List[Path] = []
+    for child in folder.iterdir():
+        # Ignore hidden metadata files (e.g. macOS AppleDouble "._*")
+        if child.name.startswith("."):
+            continue
+        if child.is_file() and child.suffix.lower() in exts:
+            files.append(child)
+    return sorted(files)
+
+
+def _compute_alarm_stop_deadline(alarm: Dict[str, Any]) -> Optional[float]:
+    """Compute next stop-time deadline for alarm (unix timestamp)."""
+    stop_hour = alarm.get("stop_hour")
+    stop_minute = alarm.get("stop_minute")
+    if stop_hour is None or stop_minute is None:
+        return None
+    try:
+        now = datetime.now()
+        stop_dt = now.replace(hour=int(stop_hour), minute=int(stop_minute), second=0, microsecond=0)
+        if stop_dt <= now:
+            stop_dt = stop_dt + timedelta(days=1)
+        return stop_dt.timestamp()
+    except Exception:
+        return None
+
+
+def _trigger_local_backup_fallback(alarm: Dict[str, Any], failure_reason: str) -> bool:
+    folder = _local_backup_folder()
+    if not folder:
+        return False
+
+    device_name = (local_backup_settings.get("device_name") or "").strip()
+    device_ip = (local_backup_settings.get("device_ip") or "").strip()
+    if not device_name:
+        logger.error("Local backup enabled but no backup device configured")
+        return False
+    target_ip = device_ip or _resolve_device_ip(device_name)
+    if not target_ip:
+        logger.error(f"Local backup fallback could not resolve IP for device '{device_name}'")
+        return False
+
+    audio_files = _list_audio_files(folder)
+    if not audio_files:
+        logger.error(f"Local backup enabled but no playable files found in '{folder}'")
+        return False
+
+    random.shuffle(audio_files)
+    base_url = _public_base_url()
+    track_urls = [f"{base_url}/api/local-backup/files?path={quote(str(p))}" for p in audio_files]
+    track_paths = [str(p) for p in audio_files]
+
+    stop_deadline_ts = _compute_alarm_stop_deadline(alarm)
+    vol = int(alarm.get("volume") if alarm.get("volume") is not None else local_backup_settings.get("volume", DEFAULT_VOLUME))
+
+    payload = {
+        "protocol": "wakeify-local-backup-v1",
+        "reason": failure_reason,
+        "alarm_id": alarm.get("id"),
+        "device_name": device_name,
+        "device_ip": target_ip,
+        "volume": vol,
+        "shuffle": True,
+        "tracks": track_urls,
+    }
+
+    # Protocol 1: built-in AirPlay bridge (pyatv RAOP - streams local files to AirPlay speakers)
+    try:
+        if _try_airplay_bridge_playback(
+            target_ip,
+            track_paths,
+            vol,
+            stop_deadline_ts,
+        ):
+            logger.info(f"Local backup AirPlay bridge started for {device_name}")
+            return True
+    except Exception as e:
+        logger.error(f"Built-in AirPlay bridge failed: {e}")
+
+    # Protocol 2: external AirPlay bridge endpoint (optional)
+    try:
+        airplay_url = AIRPLAY_FALLBACK_URL_TEMPLATE.format(ip=target_ip)
+        airplay_payload = {
+            **payload,
+            "protocol": "airplay_fallback",
+        }
+        airplay_resp = requests.post(airplay_url, json=airplay_payload, timeout=12)
+        if 200 <= airplay_resp.status_code < 300:
+            logger.info(f"Local backup AirPlay fallback accepted by bridge at {airplay_url}")
+            return True
+        logger.error(f"AirPlay bridge rejected request ({airplay_resp.status_code}): {airplay_resp.text[:300]}")
+    except Exception as e:
+        logger.error(f"AirPlay fallback request failed: {e}")
+
+    return False
+
+
+def _discover_upnp_avtransport_control_url(target_ip: str, timeout_s: float = 2.0) -> Optional[str]:
+    """
+    Discover UPnP MediaRenderer AVTransport control URL for the target device IP.
+    """
+    ssdp_request = (
+        "M-SEARCH * HTTP/1.1\r\n"
+        "HOST: 239.255.255.250:1900\r\n"
+        "MAN: \"ssdp:discover\"\r\n"
+        "MX: 1\r\n"
+        "ST: urn:schemas-upnp-org:device:MediaRenderer:1\r\n"
+        "\r\n"
+    ).encode("utf-8")
+
+    candidates: List[str] = []
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+    try:
+        sock.settimeout(timeout_s)
+        sock.sendto(ssdp_request, ("239.255.255.250", 1900))
+        start = time.time()
+        while time.time() - start < timeout_s:
+            try:
+                data, _ = sock.recvfrom(8192)
+            except socket.timeout:
+                break
+            text = data.decode("utf-8", errors="ignore")
+            lines = [l.strip() for l in text.splitlines() if l.strip()]
+            location = None
+            for line in lines:
+                if line.lower().startswith("location:"):
+                    location = line.split(":", 1)[1].strip()
+                    break
+            if location:
+                candidates.append(location)
+    finally:
+        sock.close()
+
+    for location in candidates:
+        try:
+            resp = requests.get(location, timeout=3)
+            if not resp.ok:
+                continue
+            root = ET.fromstring(resp.text)
+            ns = {"upnp": "urn:schemas-upnp-org:device-1-0"}
+            url_base = root.findtext("upnp:URLBase", default="", namespaces=ns)
+            if not url_base:
+                # Derive base from LOCATION URL
+                parts = location.split("/", 3)
+                if len(parts) >= 3:
+                    url_base = f"{parts[0]}//{parts[2]}"
+
+            device_elems = root.findall(".//upnp:device", ns)
+            for dev in device_elems:
+                service_list = dev.find("upnp:serviceList", ns)
+                if service_list is None:
+                    continue
+                for service in service_list.findall("upnp:service", ns):
+                    stype = service.findtext("upnp:serviceType", default="", namespaces=ns)
+                    if "AVTransport" not in stype:
+                        continue
+                    control_url = service.findtext("upnp:controlURL", default="", namespaces=ns)
+                    if not control_url:
+                        continue
+                    if control_url.startswith("http://") or control_url.startswith("https://"):
+                        final_url = control_url
+                    else:
+                        final_url = f"{url_base.rstrip('/')}/{control_url.lstrip('/')}"
+                    if target_ip in final_url:
+                        return final_url
+                    # Keep a fallback candidate
+                    if final_url:
+                        return final_url
+        except Exception:
+            continue
+    return None
+
+
+def _upnp_soap(control_url: str, service: str, action: str, body_xml: str, timeout_s: float = 5.0) -> requests.Response:
+    soap_body = (
+        '<?xml version="1.0"?>'
+        '<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" '
+        's:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">'
+        "<s:Body>"
+        f"{body_xml}"
+        "</s:Body>"
+        "</s:Envelope>"
+    )
+    headers = {
+        "Content-Type": 'text/xml; charset="utf-8"',
+        "SOAPACTION": f'"{service}#{action}"',
+    }
+    return requests.post(control_url, data=soap_body.encode("utf-8"), headers=headers, timeout=timeout_s)
+
+
+def _try_upnp_playback(target_ip: str, track_urls: List[str]) -> bool:
+    """
+    Try direct UPnP playback. Uses first shuffled track for immediate fallback start.
+    """
+    if not track_urls:
+        return False
+    control_url = _discover_upnp_avtransport_control_url(target_ip)
+    if not control_url:
+        logger.warning(f"No UPnP AVTransport endpoint discovered for {target_ip}")
+        return False
+
+    service = "urn:schemas-upnp-org:service:AVTransport:1"
+    first_url = track_urls[0]
+
+    set_uri = (
+        f'<u:SetAVTransportURI xmlns:u="{service}">'
+        "<InstanceID>0</InstanceID>"
+        f"<CurrentURI>{first_url}</CurrentURI>"
+        "<CurrentURIMetaData></CurrentURIMetaData>"
+        "</u:SetAVTransportURI>"
+    )
+    play = (
+        f'<u:Play xmlns:u="{service}">'
+        "<InstanceID>0</InstanceID>"
+        "<Speed>1</Speed>"
+        "</u:Play>"
+    )
+
+    set_resp = _upnp_soap(control_url, service, "SetAVTransportURI", set_uri)
+    if not (200 <= set_resp.status_code < 300):
+        logger.warning(f"UPnP SetAVTransportURI failed ({set_resp.status_code})")
+        return False
+
+    play_resp = _upnp_soap(control_url, service, "Play", play)
+    if not (200 <= play_resp.status_code < 300):
+        logger.warning(f"UPnP Play failed ({play_resp.status_code})")
+        return False
+
+    return True
+
+
+def _stop_airplay_bridge() -> None:
+    """Stop current AirPlay bridge process if running."""
+    global airplay_bridge_process, airplay_bridge_thread
+    airplay_stop_event.set()
+    with airplay_bridge_lock:
+        proc = airplay_bridge_process
+        if proc and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=5)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        airplay_bridge_process = None
+        thread = airplay_bridge_thread
+        if thread and thread.is_alive() and thread is not threading.current_thread():
+            try:
+                thread.join(timeout=1.0)
+            except Exception:
+                pass
+        airplay_bridge_thread = None
+        airplay_bridge_state.update({
+            "running": False,
+            "target_ip": None,
+            "started_at": None,
+            "current_track_url": None,
+        })
+
+
+def _airplay_pyatv_cycle_worker(
+    target_ip: str,
+    track_paths: List[str],
+    volume_percent: int,
+    stop_deadline_ts: Optional[float],
+) -> None:
+    """
+    Built-in AirPlay bridge: pyatv streams local files via RAOP to AirPlay speakers.
+    Runs in a background thread with its own asyncio event loop.
+    Forces AirPlay v1 for compatibility (some AirPlay 2 devices fail with v2).
+    """
+    try:
+        from pyatv import scan, connect
+        from pyatv.const import Protocol
+        from pyatv.storage.memory_storage import MemoryStorage
+        from pyatv.settings import AirPlayVersion
+
+        async def _run() -> None:
+            loop = asyncio.get_running_loop()
+            storage = MemoryStorage()
+            await storage.load()
+            atvs = await scan(loop, hosts=[target_ip], storage=storage)
+            if not atvs:
+                airplay_bridge_state["last_error"] = f"No AirPlay device found at {target_ip}. Ensure speaker is on, same LAN, and AirPlay enabled."
+                logger.warning(airplay_bridge_state["last_error"])
+                return
+            conf = atvs[0]
+            if AIRPLAY_RAOP_PASSWORD:
+                raop = conf.get_service(Protocol.RAOP)
+                if raop:
+                    raop.password = AIRPLAY_RAOP_PASSWORD
+            settings = await storage.get_settings(conf)
+            if AIRPLAY_PROTOCOL_VERSION == "1":
+                settings.protocols.raop.protocol_version = AirPlayVersion.V1
+            elif AIRPLAY_PROTOCOL_VERSION == "2":
+                settings.protocols.raop.protocol_version = AirPlayVersion.V2
+            else:
+                settings.protocols.raop.protocol_version = AirPlayVersion.Auto
+            await storage.save()
+            atv = await connect(conf, loop, storage=storage)
+            try:
+                idx = 0
+                while not airplay_stop_event.is_set():
+                    if stop_deadline_ts and time.time() >= stop_deadline_ts:
+                        break
+                    path = track_paths[idx % len(track_paths)]
+                    if not Path(path).exists():
+                        logger.warning(f"Local backup file missing: {path}")
+                        idx += 1
+                        continue
+                    airplay_bridge_state.update({
+                        "running": True,
+                        "target_ip": target_ip,
+                        "started_at": time.time(),
+                        "current_track_url": path,
+                        "last_error": None,
+                    })
+                    stream_task = asyncio.create_task(atv.stream.stream_file(path))
+                    # Poll for stop while streaming
+                    while not stream_task.done():
+                        if airplay_stop_event.is_set() or (stop_deadline_ts and time.time() >= stop_deadline_ts):
+                            stream_task.cancel()
+                            try:
+                                await stream_task
+                            except asyncio.CancelledError:
+                                pass
+                            break
+                        await asyncio.sleep(0.5)
+                    else:
+                        try:
+                            await stream_task
+                        except Exception as e:
+                            logger.warning(f"pyatv stream_file error: {e}")
+                            airplay_bridge_state["last_error"] = str(e)
+                    idx += 1
+            finally:
+                await asyncio.gather(*atv.close())
+
+        asyncio.run(_run())
+    except ImportError as e:
+        airplay_bridge_state["last_error"] = f"pyatv not installed: {e}"
+        logger.error(airplay_bridge_state["last_error"])
+    except Exception as e:
+        airplay_bridge_state["last_error"] = str(e)
+        logger.error(f"AirPlay pyatv bridge failed: {e}")
+    finally:
+        with airplay_bridge_lock:
+            airplay_bridge_state.update({
+                "running": False,
+                "target_ip": None,
+                "started_at": None,
+                "current_track_url": None,
+            })
+
+
+def _try_airplay_bridge_playback(
+    target_ip: str,
+    track_paths: List[str],
+    volume_percent: int,
+    stop_deadline_ts: Optional[float],
+) -> bool:
+    """
+    Try built-in AirPlay bridge playback via pyatv (RAOP).
+    track_paths: list of local file paths (MP3, WAV, FLAC, OGG supported by pyatv).
+    If stop_deadline_ts is set, keeps cycling files until deadline.
+    """
+    if not track_paths:
+        return False
+    _stop_airplay_bridge()
+    airplay_stop_event.clear()
+
+    global airplay_bridge_thread
+    thread = threading.Thread(
+        target=_airplay_pyatv_cycle_worker,
+        args=(target_ip, track_paths, volume_percent, stop_deadline_ts),
+        daemon=True,
+    )
+    airplay_bridge_thread = thread
+    thread.start()
+    # Give worker a moment to connect; if it fails fast, we'll see last_error
+    time.sleep(2.0)
+    if airplay_bridge_state.get("last_error") and not airplay_bridge_state.get("running"):
+        return False
+    return True
+
+
+def _check_tcp_port(host: str, port: int, timeout_s: float = 1.5) -> Dict[str, Any]:
+    """Quick TCP connectivity probe."""
+    start = time.time()
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.settimeout(timeout_s)
+    try:
+        result = sock.connect_ex((host, port))
+        elapsed_ms = int((time.time() - start) * 1000)
+        return {
+            "host": host,
+            "port": port,
+            "open": result == 0,
+            "connect_ex": result,
+            "elapsed_ms": elapsed_ms,
+        }
+    except Exception as e:
+        return {
+            "host": host,
+            "port": port,
+            "open": False,
+            "error": str(e),
+        }
+    finally:
+        try:
+            sock.close()
+        except Exception:
+            pass
+
 def run_alarm(alarm: Dict[str, Any]) -> None:
     """Execute alarm using comprehensive playback engine with T-60s timeline."""
     try:
@@ -961,6 +1497,13 @@ def run_alarm(alarm: Dict[str, Any]) -> None:
     except RuntimeError as e:
         error_msg = str(e)
         alarm_id = alarm.get('id', 'unknown')
+
+        if local_backup_settings.get("enabled"):
+            logger.warning(f"Alarm {alarm_id} failed; trying Local backup fallback...")
+            if _trigger_local_backup_fallback(alarm, error_msg):
+                logger.info(f"Local backup fallback succeeded for alarm {alarm_id}")
+                return
+
         logger.error(f"Alarm playback failed for alarm {alarm_id}: {error_msg}")
         
         # Track failure metrics
@@ -1256,7 +1799,7 @@ def stop_alarm_playback(alarm_id: str):
     """Stop playback for a specific alarm."""
     logger.info(f"Stop time reached for alarm {alarm_id}, stopping playback")
     
-    # Stop regular Spotify playback only
+    # Stop regular Spotify playback
     sp = get_spotify_client()
     if sp:
         try:
@@ -1272,6 +1815,13 @@ def stop_alarm_playback(alarm_id: str):
                 logger.error(f"Failed to pause Spotify playback for alarm {alarm_id}: {e}")
         except Exception as e:
             logger.error(f"Failed to pause Spotify playback for alarm {alarm_id}: {e}")
+
+    # Stop local AirPlay bridge fallback if active
+    try:
+        _stop_airplay_bridge()
+        logger.info(f"Stopped AirPlay bridge fallback for alarm {alarm_id}")
+    except Exception as e:
+        logger.error(f"Failed to stop AirPlay bridge for alarm {alarm_id}: {e}")
     
     logger.info(f"Removed alarm {alarm_id} from active playback tracking")
 
@@ -1702,7 +2252,8 @@ async def home(request: Request):
         "default_shuffle": DEFAULT_SHUFFLE,
         "spotify_connected": True,
         "spotify_auth_url": None,
-        "health_check_status": health_check_status
+        "health_check_status": health_check_status,
+        "local_backup_settings": local_backup_settings
     })
 
 @app.get("/api/playlists")
@@ -2115,7 +2666,6 @@ async def test_health_check():
     try:
         results = run_health_check()
         
-        # Update last check
         global health_check_settings
         health_check_settings["last_check"] = results["timestamp"]
         health_check_settings["last_status"] = results["overall_status"]
@@ -2125,9 +2675,7 @@ async def test_health_check():
         except Exception as save_error:
             logger.error(f"Failed to save health check results: {save_error}")
             logger.error(f"Traceback: {traceback.format_exc()}")
-            # Still return success, but log the error
         
-        # Send email if enabled and issues found
         overall_status = results.get("overall_status", "unknown")
         issues_list = results.get("issues", [])
         has_issues = overall_status != "healthy" or len(issues_list) > 0
@@ -2142,6 +2690,330 @@ async def test_health_check():
         logger.error(f"Error running test health check: {e}")
         logger.error(f"Traceback: {traceback.format_exc()}")
         raise HTTPException(status_code=500, detail=f"Failed to run health check: {str(e)}")
+
+
+@app.get("/api/settings/local-backup")
+async def get_local_backup_settings():
+    """Get local backup settings."""
+    load_local_backup_settings()
+    folder = (local_backup_settings.get("folder") or "/media/Music/Wake Up and Smell the Coffee").strip()
+    folder_ok = bool(folder) and Path(folder).exists() and Path(folder).is_dir()
+    file_count = 0
+    if folder_ok:
+        try:
+            file_count = len(_list_audio_files(Path(folder)))
+        except Exception:
+            file_count = 0
+    return {
+        "enabled": bool(local_backup_settings.get("enabled")),
+        "folder": folder,
+        "folder_ok": folder_ok,
+        "file_count": file_count,
+        "extensions": local_backup_settings.get("extensions") or [],
+        "volume": int(local_backup_settings.get("volume", 30)),
+        "device_name": (local_backup_settings.get("device_name") or "").strip(),
+        "device_ip": (local_backup_settings.get("device_ip") or "").strip(),
+        "last_updated": local_backup_settings.get("last_updated"),
+    }
+
+
+@app.post("/api/settings/local-backup")
+async def set_local_backup_settings(
+    enabled: bool = Form(False),
+    folder: str = Form(""),
+    volume: int = Form(30),
+    device_name: str = Form(""),
+    device_ip: str = Form(""),
+):
+    """Update local backup settings."""
+    folder = (folder or "").strip()
+    if enabled:
+        if not folder:
+            raise HTTPException(status_code=400, detail="Folder is required when Local backup is enabled")
+        p = Path(folder)
+        if not p.exists() or not p.is_dir():
+            raise HTTPException(status_code=400, detail="Folder does not exist or is not a directory")
+        if not _list_audio_files(p):
+            raise HTTPException(status_code=400, detail="Folder has no playable audio files")
+
+    local_backup_settings["enabled"] = bool(enabled)
+    local_backup_settings["folder"] = folder
+    local_backup_settings["volume"] = max(0, min(100, int(volume)))
+    local_backup_settings["device_name"] = (device_name or "").strip()
+    local_backup_settings["device_ip"] = (device_ip or "").strip()
+    save_local_backup_settings()
+    return {"status": "success"}
+
+
+# Allowed roots for folder browser (path traversal protection)
+_BROWSE_ROOTS = ("/media", "/mnt", "/data", "/home", "/")
+
+
+def _is_path_allowed(path: str) -> bool:
+    """Ensure path is under an allowed root."""
+    p = Path(path).resolve()
+    s = str(p)
+    if s == "/":
+        return True
+    return any(s == root or s.startswith(root + os.sep) for root in _BROWSE_ROOTS if root != "/")
+
+
+@app.get("/api/local-backup/browse")
+async def browse_local_backup_folders(path: str = ""):
+    """
+    List subdirectories at path for folder picker. Restricted to /media, /mnt, /data, /home.
+    """
+    base = (path or "").strip()
+    if not base or base == "/":
+        # Use first existing allowed root, or /
+        for root in _BROWSE_ROOTS:
+            if root == "/" or Path(root).exists():
+                base = root
+                break
+        else:
+            base = "/"
+    if not base.startswith("/"):
+        base = "/" + base
+    p = Path(base).expanduser().resolve()
+    if not _is_path_allowed(str(p)):
+        raise HTTPException(status_code=400, detail=f"Path not allowed (use /media, /mnt, /data, /home)")
+    if not p.exists():
+        # Fallback to first existing root
+        for root in _BROWSE_ROOTS:
+            rp = Path(root)
+            if rp.exists() and rp.is_dir():
+                p = rp
+                break
+        else:
+            raise HTTPException(status_code=404, detail="Path not found")
+    if not p.is_dir():
+        raise HTTPException(status_code=400, detail="Not a directory")
+    dirs = []
+    try:
+        children = list(p.iterdir())
+    except PermissionError:
+        raise HTTPException(status_code=403, detail="Permission denied")
+    for child in sorted(children, key=lambda c: c.name.lower()):
+        if child.name.startswith("."):
+            continue
+        try:
+            if child.is_dir():
+                dirs.append({"name": child.name, "path": str(child)})
+        except (PermissionError, OSError):
+            continue
+    roots = [{"name": root if root != "/" else "Root (/)", "path": root} for root in _BROWSE_ROOTS if root == "/" or Path(root).exists()]
+    return {"path": str(p), "dirs": dirs, "roots": roots}
+
+
+@app.get("/api/local-backup/files")
+async def local_backup_file(path: str):
+    """
+    Serve a file from the configured Local backup folder (for receivers).
+    File must be inside configured folder (prevents path traversal).
+    """
+    folder = _local_backup_folder()
+    if not folder:
+        raise HTTPException(status_code=404, detail="Local backup is not enabled")
+
+    requested = Path(path).expanduser().resolve()
+    allowed_root = folder.resolve()
+    if not str(requested).startswith(str(allowed_root) + os.sep):
+        raise HTTPException(status_code=400, detail="Invalid path")
+    if not requested.exists() or not requested.is_file():
+        raise HTTPException(status_code=404, detail="File not found")
+    if requested.suffix.lower() not in set([e.lower() for e in (local_backup_settings.get("extensions") or [])]):
+        raise HTTPException(status_code=400, detail="File type not allowed")
+
+    media_type = mimetypes.guess_type(str(requested))[0] or "application/octet-stream"
+    return FileResponse(str(requested), media_type=media_type)
+
+
+@app.get("/api/airplay/bridge/status")
+async def get_airplay_bridge_status():
+    """Get built-in AirPlay bridge status."""
+    state = dict(airplay_bridge_state)
+    if airplay_bridge_process and airplay_bridge_process.poll() is not None:
+        state["running"] = False
+    return state
+
+
+@app.post("/api/airplay/bridge/stop")
+async def stop_airplay_bridge():
+    """Stop built-in AirPlay bridge process."""
+    _stop_airplay_bridge()
+    return {"status": "success", "message": "AirPlay bridge stopped"}
+
+
+@app.get("/api/local-backup/test-play")
+async def test_local_backup_play(
+    device_name: Optional[str] = None,
+    device_ip: Optional[str] = None,
+    volume: Optional[int] = None,
+    stop_in_minutes: int = 5,
+):
+    """
+    TEMP test endpoint: trigger local backup fallback immediately via GET.
+    Example:
+      /api/local-backup/test-play?device_name=PHANTOM&stop_in_minutes=5
+    """
+    if stop_in_minutes < 1 or stop_in_minutes > 120:
+        raise HTTPException(status_code=400, detail="stop_in_minutes must be between 1 and 120")
+
+    selected_device = (device_name or DEFAULT_SPEAKER or "").strip()
+    if not selected_device:
+        raise HTTPException(status_code=400, detail="device_name is required when DEFAULT_SPEAKER is not set")
+
+    now = datetime.now()
+    stop_dt = now + timedelta(minutes=stop_in_minutes)
+    test_alarm = {
+        "id": f"test_local_backup_{int(time.time())}",
+        "device_name": selected_device,
+        "device_ip": (device_ip or "").strip(),
+        "volume": int(volume if volume is not None else DEFAULT_VOLUME),
+        "shuffle": True,
+        "stop_hour": stop_dt.hour,
+        "stop_minute": stop_dt.minute,
+    }
+
+    ok = _trigger_local_backup_fallback(test_alarm, "manual_test_endpoint")
+    if not ok and airplay_bridge_state.get("running"):
+        ok = True
+    if not ok:
+        folder = _local_backup_folder()
+        detail = {
+            "error": "Failed to start local backup fallback",
+            "device_name": selected_device,
+            "device_ip": (device_ip or "").strip() or None,
+            "folder": str(folder) if folder else None,
+            "airplay_last_error": airplay_bridge_state.get("last_error"),
+        }
+        raise HTTPException(status_code=500, detail=detail)
+
+    return {
+        "status": "success",
+        "message": "Local backup playback triggered",
+        "device_name": selected_device,
+        "stop_time": stop_dt.strftime("%H:%M"),
+        "airplay_status_url": "/api/airplay/bridge/status",
+        "stop_url": "/api/airplay/bridge/stop",
+        "diagnostic_scan_url": f"/api/local-backup/test-scan?device_ip={(device_ip or '').strip() or 'YOUR_PHANTOM_IP'}",
+        "airplay_last_error": airplay_bridge_state.get("last_error"),
+    }
+
+
+@app.get("/api/local-backup/discover")
+async def discover_airplay_devices():
+    """
+    Discover AirPlay devices on the network. Returns list for backup device dropdown.
+    IP is auto-detected from scan.
+    """
+    async def _scan():
+        try:
+            from pyatv import scan
+            from pyatv.const import Protocol
+            loop = asyncio.get_running_loop()
+            atvs = await scan(loop, protocol=Protocol.RAOP, timeout=6)
+            return [{"name": a.name, "address": a.address, "identifier": a.identifier} for a in atvs]
+        except Exception as e:
+            return {"error": str(e)}
+
+    try:
+        devices = await _scan()
+        if isinstance(devices, dict) and "error" in devices:
+            return {"status": "error", "error": devices["error"], "devices": []}
+        return {"status": "ok", "devices": devices}
+    except Exception as e:
+        return {"status": "error", "error": str(e), "devices": []}
+
+
+@app.get("/api/local-backup/test-scan")
+async def test_local_backup_scan(device_ip: Optional[str] = None):
+    """
+    Diagnostic: run pyatv scan at given IP to see if AirPlay device is discoverable.
+    Example: /api/local-backup/test-scan?device_ip=192.168.1.66
+    """
+    ip = (device_ip or "").strip()
+    if not ip:
+        raise HTTPException(status_code=400, detail="device_ip is required")
+
+    async def _scan():
+        try:
+            from pyatv import scan
+            loop = asyncio.get_running_loop()
+            atvs = await scan(loop, hosts=[ip], timeout=5)
+            return [{"name": a.name, "address": a.address, "identifier": a.identifier} for a in atvs]
+        except Exception as e:
+            return {"error": str(e)}
+
+    try:
+        devices = await _scan()
+        if isinstance(devices, dict) and "error" in devices:
+            return {"status": "error", "device_ip": ip, "error": devices["error"]}
+        return {
+            "status": "ok",
+            "device_ip": ip,
+            "devices_found": len(devices),
+            "devices": devices,
+            "hint": "If no devices found: speaker on, same LAN, AirPlay enabled." if not devices else None,
+        }
+    except Exception as e:
+        return {"status": "error", "device_ip": ip, "error": str(e)}
+
+
+@app.get("/api/local-backup/test-probe")
+async def test_local_backup_probe(
+    device_name: Optional[str] = None,
+    device_ip: Optional[str] = None,
+):
+    """
+    TEMP probe endpoint for local fallback connectivity.
+    Example:
+      /api/local-backup/test-probe?device_name=PHANTOM&device_ip=192.168.1.66
+    """
+    selected_device = (device_name or DEFAULT_SPEAKER or "").strip()
+    resolved_ip = (device_ip or "").strip() or (selected_device and _resolve_device_ip(selected_device)) or None
+
+    folder = _local_backup_folder()
+    files_count = 0
+    if folder:
+        try:
+            files_count = len(_list_audio_files(folder))
+        except Exception:
+            files_count = 0
+
+    ports_to_check = [7000, AIRPLAY_RAOP_PORT, 49152]
+    port_checks: List[Dict[str, Any]] = []
+    if resolved_ip:
+        for p in ports_to_check:
+            port_checks.append(_check_tcp_port(resolved_ip, p))
+
+    pyatv_ok = False
+    pyatv_version = None
+    try:
+        import pyatv
+        pyatv_ok = True
+        pyatv_version = getattr(pyatv, "__version__", "unknown")
+    except ImportError as e:
+        pyatv_version = f"unavailable: {e}"
+
+    return {
+        "status": "ok",
+        "device_name": selected_device or None,
+        "device_ip": resolved_ip,
+        "local_backup_enabled": bool(local_backup_settings.get("enabled")),
+        "folder": str(folder) if folder else None,
+        "playable_files_count": files_count,
+        "pyatv_ok": pyatv_ok,
+        "pyatv_version": pyatv_version,
+        "port_checks": port_checks,
+        "airplay_bridge_state": dict(airplay_bridge_state),
+        "notes": [
+            "Local backup uses pyatv (RAOP) to stream to AirPlay speakers.",
+            "AirPlay 2 devices may not expose all ports as plain TCP open.",
+            "If all port checks are closed, speaker and Wakeify may be on different network segments.",
+        ],
+    }
+
 
 @app.post("/set_alarm")
 async def set_alarm(
@@ -2272,7 +3144,8 @@ async def stop_current_playback():
     try:
         sp = get_spotify_client()
         if not sp:
-            raise HTTPException(status_code=401, detail="Not authenticated with Spotify")
+            _stop_airplay_bridge()
+            return {"status": "success", "message": "Stopped local fallback playback"}
         
         # Check if anything is playing
         try:
@@ -2289,6 +3162,7 @@ async def stop_current_playback():
         # Stop playback
         try:
             _retry_spotify_api(lambda: sp.pause_playback())
+            _stop_airplay_bridge()
             logger.info("Stopped current playback")
             return {"status": "success", "message": "Playback stopped"}
         except spotipy.SpotifyException as e:

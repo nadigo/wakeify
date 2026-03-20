@@ -32,6 +32,9 @@ cryptography==43.0.3
 # Timezone support
 pytz==2024.2
 
+# AirPlay/RAOP streaming (local backup to AirPlay speakers)
+pyatv==0.14.4
+
 # Playback Module Dependencies
 spotipy==2.25.0
 tenacity==8.2.3
