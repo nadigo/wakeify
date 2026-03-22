@@ -1,6 +1,6 @@
 # Environment variables
 .env
-.env-prod
+.env.prod
 # Keep .env.example as template
 !.env.example
 
