@@ -1622,7 +1622,15 @@ def run_alarm(alarm: Dict[str, Any]) -> None:
             logger.error("  4. Wait a few seconds, then retry the alarm")
             logger.error("=" * 60)
     except Exception as e:
-        logger.error(f"Error running alarm {alarm.get('id', 'unknown')}: {e}")
+        alarm_id = alarm.get('id', 'unknown')
+        target_device_name = alarm.get("device_name", DEFAULT_SPEAKER)
+        # Try local backup fallback for any exception when alarm has fallback enabled
+        if local_backup_settings.get("enabled") and alarm.get("fallback", False):
+            logger.warning(f"Alarm {alarm_id} failed ({type(e).__name__}); trying Local backup fallback...")
+            if _trigger_local_backup_fallback(alarm, str(e)):
+                logger.info(f"Local backup fallback succeeded for alarm {alarm_id}")
+                return
+        logger.error(f"Error running alarm {alarm_id}: {e}")
         logger.error(f"Traceback: {traceback.format_exc()}")
 
 def prewarm_device(alarm: Dict[str, Any]) -> None:
@@ -1781,18 +1789,21 @@ def schedule_alarms():
     """Schedule all alarms using APScheduler with T-60 prewarm."""
     global scheduler
     
+    scheduler_tz = os.getenv("TZ", "America/New_York")
+    
     # Remove existing jobs
     if scheduler:
         scheduler.remove_all_jobs()
     
+    scheduled_count = 0
     # Schedule each alarm
     for alarm in alarms:
         if not alarm.get('active', True):
             continue
         
         alarm_id = alarm['id']
-        hour = alarm.get('hour', 0)
-        minute = alarm.get('minute', 0)
+        hour = int(alarm.get('hour', 0))
+        minute = int(alarm.get('minute', 0))
         dow = alarm.get('dow', '')
         
         # Convert day of week to cron format (APScheduler uses ISO 8601: Monday=0, Sunday=6)
@@ -1814,41 +1825,59 @@ def schedule_alarms():
                 if prewarm_hour < 0:
                     prewarm_hour = 23
             
-            prewarm_trigger = CronTrigger(hour=prewarm_hour, minute=prewarm_minute, day_of_week=day_of_week)
+            prewarm_trigger = CronTrigger(
+                hour=prewarm_hour, minute=prewarm_minute, day_of_week=day_of_week,
+                timezone=scheduler_tz
+            )
             scheduler.add_job(
                 prewarm_device,
                 trigger=prewarm_trigger,
                 args=(alarm,),
                 id=f"prewarm_{alarm_id}",
-                replace_existing=True
+                replace_existing=True,
+                misfire_grace_time=3600,
+                coalesce=True
             )
             
-            # Schedule alarm start
-            trigger = CronTrigger(hour=hour, minute=minute, day_of_week=day_of_week)
+            # Schedule alarm start (CronTrigger does not inherit scheduler timezone - must pass explicitly)
+            trigger = CronTrigger(
+                hour=hour, minute=minute, day_of_week=day_of_week,
+                timezone=scheduler_tz
+            )
             scheduler.add_job(
                 run_alarm,
                 trigger=trigger,
                 args=(alarm,),
                 id=f"alarm_{alarm_id}",
                 replace_existing=True,
-                misfire_grace_time=None  # Allow misfired alarms to run regardless of delay
+                misfire_grace_time=3600,  # Allow up to 1h late (app was down) before skipping
+                coalesce=True
             )
+            logger.info(f"Scheduled alarm {alarm_id} for {hour:02d}:{minute:02d} days={day_of_week}")
+            scheduled_count += 1
             
             # Schedule alarm stop if stop time is set
             stop_hour = alarm.get('stop_hour')
             stop_minute = alarm.get('stop_minute')
             if stop_hour is not None and stop_minute is not None:
-                stop_trigger = CronTrigger(hour=stop_hour, minute=stop_minute, day_of_week=day_of_week)
+                stop_trigger = CronTrigger(
+                    hour=int(stop_hour), minute=int(stop_minute), day_of_week=day_of_week,
+                    timezone=scheduler_tz
+                )
                 scheduler.add_job(
                     stop_alarm_playback,
                     trigger=stop_trigger,
                     args=(alarm_id,),
                     id=f"stop_{alarm_id}",
                     replace_existing=True,
-                    misfire_grace_time=None  # Allow misfired alarms to run regardless of delay
+                    misfire_grace_time=3600,
+                    coalesce=True
                 )
         except Exception as e:
             logger.error(f"Failed to schedule alarm {alarm_id}: {e}", exc_info=True)
+    
+    if scheduled_count > 0:
+        logger.info(f"Scheduled {scheduled_count} alarm(s) (timezone={scheduler_tz})")
 
 def stop_alarm_playback(alarm_id: str):
     """Stop playback for a specific alarm."""
@@ -3173,6 +3202,7 @@ async def set_alarm(request: Request):
         try:
             save_data()
             schedule_alarms()
+            schedule_health_check()  # Restore health check job (schedule_alarms removes all jobs)
             logger.info(f"Successfully saved and scheduled alarm {alarm['id']}")
         except Exception as e:
             logger.error(f"Error saving/scheduling alarm {alarm.get('id', 'unknown')}: {e}")
@@ -3199,6 +3229,7 @@ async def delete_alarm(alarm_id: str):
         
         # Reschedule all alarms without the deleted alarm
         schedule_alarms()
+        schedule_health_check()  # Restore health check job (schedule_alarms removes all jobs)
         
         logger.info(f"Deleted alarm: {alarm_id}")
         return {"status": "success"}
