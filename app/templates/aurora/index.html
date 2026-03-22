@@ -1229,7 +1229,21 @@
           alert(detail.detail || 'Failed to start playback');
           return;
         }
-        alert('Playback started');
+        // Poll for actual result (playback runs in background)
+        for (let i = 0; i < 15; i++) {
+          await new Promise(r => setTimeout(r, 3000));
+          const statusRes = await fetch(`/api/playback_status?alarm_id=${alarmId}`);
+          const status = await statusRes.json();
+          if (status.status === 'success') {
+            alert('Playback started on your device!');
+            return;
+          }
+          if (status.status === 'failed') {
+            alert('Playback failed: ' + (status.error || status.message || 'Device may be offline'));
+            return;
+          }
+        }
+        alert('Playback started in background. If no sound, check device is on.');
       } catch (error) {
         console.error(error);
         alert('Failed to start playback');

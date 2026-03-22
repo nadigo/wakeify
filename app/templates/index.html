@@ -1266,20 +1266,33 @@
             }
         }
         
-        // Play alarm now
+        // Play alarm now - poll for actual result since playback runs in background
         async function playNow(alarmId) {
             try {
                 const response = await fetch(`/play_alarm_now/${alarmId}`, {
                     method: 'POST'
                 });
                 
-                if (response.ok) {
-                    const result = await response.json();
-                    alert('Playback started!');
-                } else {
+                if (!response.ok) {
                     const error = await response.json();
                     alert(error.detail || 'Failed to start playback');
+                    return;
                 }
+                // Poll for up to 45s - playback can take time to wake device
+                for (let i = 0; i < 15; i++) {
+                    await new Promise(r => setTimeout(r, 3000));
+                    const statusRes = await fetch(`/api/playback_status?alarm_id=${alarmId}`);
+                    const status = await statusRes.json();
+                    if (status.status === 'success') {
+                        alert('Playback started on your device!');
+                        return;
+                    }
+                    if (status.status === 'failed') {
+                        alert('Playback failed: ' + (status.error || status.message || 'Device may be offline or sleeping'));
+                        return;
+                    }
+                }
+                alert('Playback started in background. If no sound, check device is on and try again.');
             } catch (error) {
                 console.error('Error starting playback:', error);
                 alert('Failed to start playback');

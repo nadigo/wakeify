@@ -86,6 +86,21 @@ async def lifespan(app: FastAPI):
     
     # Initialize alarm configuration
     alarm_config = AlarmPlaybackConfig()
+    # Load device profiles from devices.json so Play Now can wake sleeping devices (PHANTOM, etc.)
+    if DEVICES_FILE.exists():
+        try:
+            with open(DEVICES_FILE, "r") as f:
+                dev_data = json.load(f)
+            dev_list = dev_data.get("devices", dev_data) if isinstance(dev_data, dict) else (dev_data if isinstance(dev_data, list) else [])
+            for d in dev_list:
+                try:
+                    alarm_config.targets.append(DeviceProfile(**d))
+                except Exception:
+                    pass
+            if alarm_config.targets:
+                logger.info(f"Loaded {len(alarm_config.targets)} device profiles from {DEVICES_FILE}")
+        except Exception as e:
+            logger.debug(f"Could not load device profiles: {e}")
     
     # Initialize scheduler - use TZ env for timezone (matches container/system TZ)
     scheduler_tz = os.getenv("TZ", "America/New_York")
@@ -177,6 +192,7 @@ sp_oauth = SpotifyOAuth(
 alarms: List[Dict[str, Any]] = []
 devices: List[Dict[str, Any]] = []
 spotify = None
+last_playback_result: Dict[str, Any] = {}  # {alarm_id, success, message, timestamp} - set by run_alarm
 spotify_lock = threading.Lock()  # Thread-safe access to spotify client
 scheduler = None
 running = True
@@ -753,18 +769,11 @@ def run_health_check() -> Dict[str, Any]:
                         device_status["is_active"] = spotify_device.get('is_active', False)
                         device_status["device_id"] = spotify_device.get('id')
                         break
-            
-            if not device_status["available_in_spotify"]:
-                # Spotify API only returns online devices; off/sleeping devices won't appear
-                device_status["issues"].append(f"Device '{device_name}' not in Spotify list (may be off or sleeping)")
-                # Only add to results.issues when Spotify is connected - otherwise root cause is auth
-                if results["spotify_connection"]["api_accessible"]:
-                    results["issues"].append(f"Alarm '{alarm_id}' ({alarm_time}): Device '{device_name}' not available in Spotify")
-            
-            # Optionally check mDNS discovery (use same name matching as Spotify check)
+
+            # Check mDNS discovery - sleeping devices may still be discoverable; alarm prewarm will wake them
             try:
                 from alarm_playback.discovery import discover_all_connect_devices
-                discovered_devices = discover_all_connect_devices(timeout_s=2.0)
+                discovered_devices = discover_all_connect_devices(timeout_s=3.0)
                 mdn_matching = matching_names
                 for discovered in discovered_devices:
                     discovered_name = (discovered.instance_name or "").strip()
@@ -784,7 +793,20 @@ def run_health_check() -> Dict[str, Any]:
                         break
             except Exception:
                 pass
-            
+
+            # Device has static config (ip + cpath) - alarm can wake it even when sleeping
+            key = device_name.lower().strip()
+            profile = device_profiles.get(key)
+            has_wakeable_config = bool(profile and profile.ip and profile.cpath)
+
+            if not device_status["available_in_spotify"]:
+                # Spotify API only returns online devices; off/sleeping devices won't appear
+                device_status["issues"].append(f"Device '{device_name}' not in Spotify list (may be off or sleeping)")
+                # Don't add to results.issues when device is discoverable or has static config - alarm will wake it
+                device_reachable = device_status["mdns_discoverable"] or has_wakeable_config
+                if results["spotify_connection"]["api_accessible"] and not device_reachable:
+                    results["issues"].append(f"Alarm '{alarm_id}' ({alarm_time}): Device '{device_name}' not available in Spotify")
+
             results["devices"].append(device_status)
         
         # Determine overall status
@@ -1420,6 +1442,8 @@ def _check_tcp_port(host: str, port: int, timeout_s: float = 1.5) -> Dict[str, A
 
 def run_alarm(alarm: Dict[str, Any]) -> None:
     """Execute alarm using comprehensive playback engine with T-60s timeline."""
+    global last_playback_result
+    alarm_id = alarm.get("id", "unknown")
     try:
         playlist_name = alarm.get('playlist_name', 'Unknown Playlist')
         alarm_id = alarm.get('id')
@@ -1433,11 +1457,11 @@ def run_alarm(alarm: Dict[str, Any]) -> None:
             return
         
         # Use comprehensive playback engine
-        # Try to get existing device profile first, but don't create new ones via mDNS
-        # Let the orchestrator handle Web API discovery first
+        # Try to get existing device profile first (case-insensitive - alarm may have "PHANTOM", profile "Phantom")
         device_profile = None
+        target_lower = target_device_name.lower().strip()
         for profile in alarm_config.targets:
-            if profile.name == target_device_name:
+            if (profile.name or "").lower().strip() == target_lower:
                 device_profile = profile
                 break
         
@@ -1508,10 +1532,10 @@ def run_alarm(alarm: Dict[str, Any]) -> None:
         alarm_volume = alarm.get("volume", DEFAULT_VOLUME)
         device_profile.volume_preset = alarm_volume
         
-        # Update device profile in config targets
+        # Update device profile in config targets (case-insensitive match)
         found_in_targets = False
         for i, target in enumerate(alarm_config.targets):
-            if target.name == target_device_name:
+            if (target.name or "").lower().strip() == target_lower:
                 alarm_config.targets[i] = device_profile
                 found_in_targets = True
                 break
@@ -1592,6 +1616,17 @@ def run_alarm(alarm: Dict[str, Any]) -> None:
         except Exception:
             pass
         
+        # Update last playback result for Play Now feedback
+        success = not (metrics.branch and metrics.branch.startswith("failed:"))
+        last_playback_result = {
+            "alarm_id": alarm_id,
+            "success": success,
+            "message": f"Playback {'started' if success else 'failed'} ({metrics.branch or 'unknown'})",
+            "timestamp": time.time(),
+        }
+        if not success and metrics.errors:
+            last_playback_result["error"] = metrics.errors[-1].get("error", str(metrics.errors[-1]))
+
         if metrics.errors:
             logger.warning(f"Errors encountered: {len(metrics.errors)}")
             for error in metrics.errors:
@@ -1612,9 +1647,22 @@ def run_alarm(alarm: Dict[str, Any]) -> None:
         if local_backup_settings.get("enabled") and alarm.get("fallback", False):
             logger.warning(f"Alarm {alarm_id} failed; trying Local backup fallback...")
             if _trigger_local_backup_fallback(alarm, error_msg):
+                last_playback_result = {
+                    "alarm_id": alarm_id,
+                    "success": True,
+                    "message": "Local fallback playback started",
+                    "timestamp": time.time(),
+                }
                 logger.info(f"Local backup fallback succeeded for alarm {alarm_id}")
                 return
 
+        last_playback_result = {
+            "alarm_id": alarm_id,
+            "success": False,
+            "message": error_msg,
+            "timestamp": time.time(),
+            "error": error_msg,
+        }
         logger.error(f"Alarm playback failed for alarm {alarm_id}: {error_msg}")
         
         # Track failure metrics
@@ -1678,12 +1726,24 @@ def run_alarm(alarm: Dict[str, Any]) -> None:
             logger.error("  4. Wait a few seconds, then retry the alarm")
             logger.error("=" * 60)
     except Exception as e:
-        alarm_id = alarm.get('id', 'unknown')
         target_device_name = alarm.get("device_name", DEFAULT_SPEAKER)
+        last_playback_result = {
+            "alarm_id": alarm_id,
+            "success": False,
+            "message": str(e),
+            "timestamp": time.time(),
+            "error": str(e),
+        }
         # Try local backup fallback for any exception when alarm has fallback enabled
         if local_backup_settings.get("enabled") and alarm.get("fallback", False):
             logger.warning(f"Alarm {alarm_id} failed ({type(e).__name__}); trying Local backup fallback...")
             if _trigger_local_backup_fallback(alarm, str(e)):
+                last_playback_result = {
+                    "alarm_id": alarm_id,
+                    "success": True,
+                    "message": "Local fallback playback started",
+                    "timestamp": time.time(),
+                }
                 logger.info(f"Local backup fallback succeeded for alarm {alarm_id}")
                 return
         logger.error(f"Error running alarm {alarm_id}: {e}")
@@ -3293,9 +3353,26 @@ async def delete_alarm(alarm_id: str):
         logger.error(f"Error deleting alarm: {e}")
         raise HTTPException(status_code=500, detail="Failed to delete alarm")
 
+@app.get("/api/playback_status")
+async def get_playback_status(alarm_id: Optional[str] = None):
+    """Get last playback result for Play Now feedback (poll after clicking Play Now)."""
+    global last_playback_result
+    if not last_playback_result:
+        return {"status": "none", "message": "No playback yet"}
+    if alarm_id and last_playback_result.get("alarm_id") != alarm_id:
+        return {"status": "pending", "message": "Waiting for playback..."}
+    return {
+        "status": "success" if last_playback_result.get("success") else "failed",
+        "message": last_playback_result.get("message", ""),
+        "error": last_playback_result.get("error"),
+    }
+
+
 @app.post("/play_alarm_now/{alarm_id}")
 async def play_alarm_now(alarm_id: str):
     """Play an alarm immediately."""
+    global last_playback_result
+    last_playback_result = {}  # Reset so frontend can poll for new result
     try:
         # Find the alarm
         alarm = None

@@ -235,7 +235,7 @@ def discover_all_connect_devices(timeout_s: float = 3.0) -> List[DiscoveryResult
     Returns:
         List of DiscoveryResult objects for all found devices
     """
-    logger.info(f"Discovering all Spotify Connect devices (timeout: {timeout_s}s)")
+    logger.debug(f"Discovering all Spotify Connect devices (timeout: {timeout_s}s)")
     
     zeroconf = None
     browser = None
@@ -260,7 +260,7 @@ def discover_all_connect_devices(timeout_s: float = 3.0) -> List[DiscoveryResult
         services = listener.snapshot()
         if not services:
             services = listener.discovered_services
-        logger.info(f"Discovered {len(services)} Spotify Connect devices")
+        logger.debug(f"Discovered {len(services)} Spotify Connect devices")
         return services
     
     except Exception as e:

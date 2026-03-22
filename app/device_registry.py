@@ -63,7 +63,7 @@ class DeviceRegistry:
         try:
             # Discover all Spotify Connect devices
             discovered_devices = discover_all_connect_devices(timeout_s=3.0)
-            logger.info(f"Discovered {len(discovered_devices)} Spotify Connect devices")
+            logger.debug(f"Discovered {len(discovered_devices)} Spotify Connect devices")
             
             # Convert to device profiles
             device_profiles = []
@@ -197,7 +197,7 @@ class DeviceRegistry:
                         if friendly_name and len(friendly_name) > 0:
                             # Use device property name directly - no pattern-based cleaning
                             field_type = "friendly" if field != 'modelDisplayName' else "model"
-                            logger.info(f"getInfo SUCCESS: Using {field_type} name '{friendly_name}' from field '{field}' for device {discovery_result.instance_name} ({discovery_result.ip}:{discovery_result.port})")
+                            logger.debug(f"getInfo SUCCESS: Using {field_type} name '{friendly_name}' from field '{field}' for device {discovery_result.instance_name} ({discovery_result.ip}:{discovery_result.port})")
                             return friendly_name
                 
                 # Log available fields if no name found

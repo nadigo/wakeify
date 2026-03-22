@@ -38,41 +38,44 @@ class AlarmPlaybackEngine:
         # Circuit breakers for device failure tracking
         self.circuit_breakers: Dict[str, CircuitBreakerState] = {}
         
-        # Device registry
+        # Device registry (lowercase keys for case-insensitive lookup - alarm "PHANTOM" vs profile "Phantom")
         self._registry: Dict[str, DeviceProfile] = {}
         for device in cfg.targets:
-            self._registry[device.name] = device
-            self.circuit_breakers[device.name] = CircuitBreakerState(device.name)
+            key = (device.name or "").lower().strip()
+            if key:
+                self._registry[key] = device
+                self.circuit_breakers[key] = CircuitBreakerState(device.name)
         
         logger.info(f"Initialized alarm playback engine with {len(self._registry)} target devices")
     
     def _get_target_profile(self, target_name: str) -> DeviceProfile:
-        """Get target device profile by name"""
-        if target_name not in self._registry:
-            raise ValueError(f"Target device '{target_name}' not found in registry")
-        return self._registry[target_name]
+        """Get target device profile by name (case-insensitive)"""
+        key = (target_name or "").lower().strip()
+        if key and key in self._registry:
+            return self._registry[key]
+        raise ValueError(f"Target device '{target_name}' not found in registry")
     
     def _should_bypass_primary(self, target_name: str) -> bool:
         """Check if primary path should be bypassed due to circuit breaker"""
-        if target_name not in self.circuit_breakers:
-            # Create circuit breaker for unknown device
-            self.circuit_breakers[target_name] = CircuitBreakerState(target_name)
-        return self.circuit_breakers[target_name].should_bypass_primary()
-    
+        key = (target_name or "").lower().strip()
+        if key not in self.circuit_breakers:
+            self.circuit_breakers[key] = CircuitBreakerState(target_name)
+        return self.circuit_breakers[key].should_bypass_primary()
+
     def _record_failure(self, target_name: str):
         """Record a failure for circuit breaker"""
-        if target_name not in self.circuit_breakers:
-            # Create circuit breaker for unknown device
-            self.circuit_breakers[target_name] = CircuitBreakerState(target_name)
-        self.circuit_breakers[target_name].record_failure()
+        key = (target_name or "").lower().strip()
+        if key not in self.circuit_breakers:
+            self.circuit_breakers[key] = CircuitBreakerState(target_name)
+        self.circuit_breakers[key].record_failure()
         logger.warning(f"Recorded failure for device {target_name}")
-    
+
     def _record_success(self, target_name: str):
         """Record a success for circuit breaker"""
-        if target_name not in self.circuit_breakers:
-            # Create circuit breaker for unknown device
-            self.circuit_breakers[target_name] = CircuitBreakerState(target_name)
-        self.circuit_breakers[target_name].record_success()
+        key = (target_name or "").lower().strip()
+        if key not in self.circuit_breakers:
+            self.circuit_breakers[key] = CircuitBreakerState(target_name)
+        self.circuit_breakers[key].record_success()
         logger.info(f"Recorded success for device {target_name}")
     
     def _needs_adduser(self, target: DeviceProfile) -> bool:
@@ -100,17 +103,28 @@ class AlarmPlaybackEngine:
             # No profile found, use just the target name
             matching_names = [target_name]
         
-        # Create case-insensitive lookup set
+        # Create case-insensitive lookup set for exact match
         matching_names_set = {name.lower().strip() for name in matching_names if name}
         
-        # Try exact match (case-insensitive) against stored names only
+        # Try exact match (case-insensitive) against stored names
         for device in devices:
             if not device.name:
                 continue
             device_name_normalized = device.name.lower().strip()
             if device_name_normalized in matching_names_set:
-                logger.debug(f"Exact match found from stored mapping: {device.name} matches one of {matching_names}")
+                logger.debug(f"Exact match found: {device.name} matches one of {matching_names}")
                 return device
+        
+        # Fallback: partial match - Spotify may return "Phantom" when we have "Phantom98dB-N40X..."
+        # or vice versa (Phantom speakers can appear with shortened names)
+        for device in devices:
+            if not device.name:
+                continue
+            dev_lower = device.name.lower().strip()
+            for stored in matching_names_set:
+                if stored in dev_lower or dev_lower in stored:
+                    logger.info(f"Partial match found: Spotify device '{device.name}' matches stored '{stored}'")
+                    return device
         
         device_names = [d.name for d in devices] if devices else []
         logger.warning(f"No exact match found for {target_name} (tried names: {matching_names}) in Spotify devices: {device_names}")
