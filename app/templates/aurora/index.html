@@ -907,6 +907,7 @@
                     <span>Device · {{ alarm.device_name }}</span>
                     <span>Volume · {{ alarm.volume }}%</span>
                     <span>Shuffle {{ 'On' if alarm.shuffle else 'Off' }}</span>
+                    <span>Fallback {{ 'On' if alarm.get('fallback') else 'Off' }}</span>
                   </div>
                   <span class="alarm-meta-days">
                     {% set dow_list = alarm.dow.split(',') %}
@@ -971,6 +972,14 @@
             <label class="toggle-row" for="shuffle">
               <input type="checkbox" name="shuffle" id="shuffle"{% if default_shuffle %} checked{% endif %}>
               <span>Shuffle playlist</span>
+            </label>
+          </div>
+
+          <div class="field toggle-field">
+            <label class="toggle-row" for="fallback">
+              <input type="hidden" name="fallback" value="0">
+              <input type="checkbox" name="fallback" value="1" id="fallback">
+              <span>Fallback</span>
             </label>
           </div>
 

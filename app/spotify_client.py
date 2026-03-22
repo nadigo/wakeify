@@ -77,10 +77,12 @@ def refresh_token_simple(token: Optional[Dict[str, Any]]) -> Optional[Dict[str, 
     return None
 
 def save_token_simple(token: Dict[str, Any]) -> None:
-    """Save token to file"""
+    """Save token to file atomically to avoid corruption from concurrent writes."""
     try:
-        with open(TOKEN_FILE, 'w') as f:
-            json.dump(token, f)
+        tmp_path = TOKEN_FILE + ".tmp"
+        with open(tmp_path, "w") as f:
+            json.dump(token, f, indent=2)
+        os.replace(tmp_path, TOKEN_FILE)
     except Exception as e:
         logger.error(f"Failed to save token: {e}")
 

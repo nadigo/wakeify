@@ -105,7 +105,12 @@ async def lifespan(app: FastAPI):
     cache_refresh_thread = threading.Thread(target=background_cache_refresh, daemon=True)
     cache_refresh_thread.start()
     logger.info("Background cache refresh started")
-    
+
+    # Proactive token refresh: keep Spotify token warm to avoid expiry during idle (tokens expire in ~1h)
+    token_refresh_thread = threading.Thread(target=background_spotify_token_refresh, daemon=True)
+    token_refresh_thread.start()
+    logger.info("Background Spotify token refresh started")
+
     logger.info("Alarm system started")
     
     yield  # Application runs here
@@ -165,7 +170,7 @@ sp_oauth = SpotifyOAuth(
     scope="user-read-playback-state user-modify-playback-state user-read-currently-playing playlist-read-private",
     cache_path=str(TOKEN_FILE),  # Spotipy will manage this file automatically
     open_browser=False,
-    show_dialog=True
+    show_dialog=False,  # Avoid forcing re-consent; token refresh works without it
 )
 
 # Global variables
@@ -408,13 +413,43 @@ def get_spotify_client():
     
     return spotify
 
+def _try_spotify_token_refresh() -> bool:
+    """
+    Attempt to refresh the Spotify token manually. Called before reset on 401.
+    Returns True if refresh succeeded (caller should NOT reset), False otherwise.
+    """
+    try:
+        token_info = sp_oauth.get_cached_token()
+        if not token_info and TOKEN_FILE.exists():
+            with open(TOKEN_FILE, "r") as f:
+                token_info = json.load(f)
+        refresh_token = token_info.get("refresh_token") if token_info else None
+        if not refresh_token:
+            return False
+        new_token = sp_oauth.refresh_access_token(refresh_token)
+        if new_token:
+            logger.info("Spotify token refreshed successfully after 401 (avoiding reset)")
+            return True
+    except Exception as e:
+        logger.debug(f"Manual token refresh failed (will reset): {e}")
+    return False
+
+
 def _reset_spotify_client():
     """Reset Spotify client and invalidate caches (thread-safe)."""
     global spotify
-    
+
     with spotify_lock:
         spotify = None
         _invalidate_spotify_caches()
+
+
+def _reset_spotify_client_on_401():
+    """On 401: try manual token refresh first; only reset if that fails."""
+    if _try_spotify_token_refresh():
+        return
+    _reset_spotify_client()
+
 
 def get_spotify_auth_url():
     """Generate Spotify OAuth authorization URL."""
@@ -919,6 +954,9 @@ def _compute_alarm_stop_deadline(alarm: Dict[str, Any]) -> Optional[float]:
 
 
 def _trigger_local_backup_fallback(alarm: Dict[str, Any], failure_reason: str) -> bool:
+    """Trigger local backup only if alarm has fallback enabled."""
+    if not alarm.get("fallback", False):
+        return False
     folder = _local_backup_folder()
     if not folder:
         return False
@@ -1498,7 +1536,7 @@ def run_alarm(alarm: Dict[str, Any]) -> None:
         error_msg = str(e)
         alarm_id = alarm.get('id', 'unknown')
 
-        if local_backup_settings.get("enabled"):
+        if local_backup_settings.get("enabled") and alarm.get("fallback", False):
             logger.warning(f"Alarm {alarm_id} failed; trying Local backup fallback...")
             if _trigger_local_backup_fallback(alarm, error_msg):
                 logger.info(f"Local backup fallback succeeded for alarm {alarm_id}")
@@ -1810,7 +1848,7 @@ def stop_alarm_playback(alarm_id: str):
                 pass
             elif e.http_status == 401:
                 logger.warning(f"401 Unauthorized pausing playback for alarm {alarm_id} - token may be expired")
-                _reset_spotify_client()
+                _reset_spotify_client_on_401()
             else:
                 logger.error(f"Failed to pause Spotify playback for alarm {alarm_id}: {e}")
         except Exception as e:
@@ -1844,7 +1882,7 @@ def background_device_registration():
                 except (EOFError, spotipy.SpotifyException) as e:
                     if isinstance(e, spotipy.SpotifyException) and e.http_status == 401:
                         logger.warning("401 Unauthorized checking Spotify devices - token may be expired")
-                        _reset_spotify_client()
+                        _reset_spotify_client_on_401()
                     continue
                 except Exception as e:
                     logger.warning(f"Spotify devices fetch failed in registration thread: {e}")
@@ -1874,6 +1912,25 @@ def background_device_registration():
         except Exception as e:
             logger.error(f"Error in background device registration: {e}")
             time.sleep(60)
+
+
+def background_spotify_token_refresh():
+    """Proactively refresh Spotify token every 45 min to avoid expiry during idle (tokens expire in ~1h)."""
+    TOKEN_REFRESH_INTERVAL = 2700  # 45 minutes
+    while running:
+        try:
+            time.sleep(TOKEN_REFRESH_INTERVAL)
+            sp = get_spotify_client()
+            if sp:
+                try:
+                    _retry_spotify_api(lambda: sp.current_user(), max_retries=2)
+                    logger.debug("Spotify token kept warm (proactive refresh)")
+                except (EOFError, spotipy.SpotifyException) as e:
+                    if isinstance(e, spotipy.SpotifyException) and e.http_status == 401:
+                        _reset_spotify_client_on_401()
+        except Exception as e:
+            logger.debug(f"Proactive token refresh skipped: {e}")
+
 
 def background_cache_refresh():
     """Refresh device cache in background every 300s to keep it warm."""
@@ -2044,7 +2101,7 @@ def background_cache_refresh():
                     except (EOFError, spotipy.SpotifyException) as e:
                         if isinstance(e, spotipy.SpotifyException) and e.http_status == 401:
                             logger.warning("401 Unauthorized getting Spotify devices - token may be expired")
-                            _reset_spotify_client()
+                            _reset_spotify_client_on_401()
                     except Exception:
                         pass
                 
@@ -2087,6 +2144,7 @@ async def health():
 async def home(request: Request):
     """Main page."""
     global spotify  # Declare global at function level
+    load_data()  # Always serve fresh alarms from disk (fixes fallback display after create)
     
     # Check for callback parameters
     connected = request.query_params.get("connected")
@@ -2138,7 +2196,7 @@ async def home(request: Request):
                 except spotipy.SpotifyException as e:
                     if e.http_status == 401:
                         logger.error(f"401 Unauthorized getting playlists - token expired or invalid")
-                        _reset_spotify_client()
+                        _reset_spotify_client_on_401()
                     else:
                         logger.error(f"Spotify API error getting playlists (HTTP {e.http_status}): {e}")
                     playlists = []
@@ -2222,7 +2280,7 @@ async def home(request: Request):
                     except (EOFError, spotipy.SpotifyException) as e:
                         if isinstance(e, spotipy.SpotifyException) and e.http_status == 401:
                             logger.warning("401 Unauthorized getting Spotify devices - token may be expired")
-                            _reset_spotify_client()
+                            _reset_spotify_client_on_401()
                     except Exception:
                         pass
             except Exception as e:
@@ -2289,7 +2347,7 @@ async def get_playlists():
         except spotipy.SpotifyException as e:
             if e.http_status == 401:
                 logger.error(f"401 Unauthorized getting playlists - token expired or invalid")
-                _reset_spotify_client()
+                _reset_spotify_client_on_401()
                 raise HTTPException(status_code=401, detail="Spotify authentication expired. Please re-authenticate.")
             elif e.http_status == 429:
                 logger.error(f"Rate limit exceeded getting playlists")
@@ -2330,7 +2388,7 @@ async def get_spotify_devices():
     except spotipy.SpotifyException as e:
         if e.http_status == 401:
             logger.error(f"401 Unauthorized getting Spotify devices - token expired or invalid")
-            _reset_spotify_client()
+            _reset_spotify_client_on_401()
             raise HTTPException(status_code=401, detail="Spotify authentication expired. Please re-authenticate.")
         elif e.http_status == 429:
             logger.error(f"Rate limit exceeded getting Spotify devices")
@@ -2482,7 +2540,7 @@ async def get_devices():
                 except (EOFError, spotipy.SpotifyException) as e:
                     if isinstance(e, spotipy.SpotifyException) and e.http_status == 401:
                         logger.warning("401 Unauthorized getting Spotify devices - token may be expired")
-                        _reset_spotify_client()
+                        _reset_spotify_client_on_401()
                 except Exception:
                     pass
         except Exception:
@@ -2871,6 +2929,7 @@ async def test_local_backup_play(
         "device_ip": (device_ip or "").strip(),
         "volume": int(volume if volume is not None else DEFAULT_VOLUME),
         "shuffle": True,
+        "fallback": True,  # test endpoint always triggers fallback
         "stop_hour": stop_dt.hour,
         "stop_minute": stop_dt.minute,
     }
@@ -3016,30 +3075,37 @@ async def test_local_backup_probe(
 
 
 @app.post("/set_alarm")
-async def set_alarm(
-    playlist_uri: str = Form(...),
-    device_name: str = Form(...),
-    hour: int = Form(...),
-    minute: int = Form(...),
-    hour_period: str = Form(...),
-    stop_hour: Optional[str] = Form(None),
-    stop_minute: Optional[str] = Form(None),
-    stop_hour_period: Optional[str] = Form(None),
-    dow: List[str] = Form(...),
-    volume: int = Form(...),
-    shuffle: bool = Form(False)
-):
+async def set_alarm(request: Request):
     """Set a new alarm."""
     try:
+        form = await request.form()
+        playlist_uri = (form.get("playlist_uri") or "").strip()
+        device_name = (form.get("device_name") or "").strip()
+        if not playlist_uri or not device_name:
+            raise HTTPException(status_code=400, detail="Playlist and device are required")
+        hour = int(form.get("hour", 7))
+        minute = int(form.get("minute", 0))
+        hour_period = form.get("hour_period") or "AM"
+        stop_hour = form.get("stop_hour")
+        stop_minute = form.get("stop_minute")
+        stop_hour_period = form.get("stop_hour_period")
+        dow = form.getlist("dow") or ["mon", "tue", "wed", "thu", "fri"]
+        volume = int(form.get("volume", 50))
+        shuffle = form.get("shuffle") in ("on", "true", "1", "yes")
+        # Fallback: hidden sends "0" when unchecked; when checked, checkbox adds "1" - take last value
+        fallback_vals = form.getlist("fallback")
+        fallback_bool = (fallback_vals[-1] if fallback_vals else "0") in ("1", "on", "true", "yes")
+        logger.info(f"set_alarm fallback_vals={fallback_vals} fallback_bool={fallback_bool}")
+        
         # Convert to 24-hour format
         if hour_period == "PM" and hour != 12:
             hour += 12
         elif hour_period == "AM" and hour == 12:
             hour = 0
         
-        # Parse stop times - convert empty strings to None, then to int
-        parsed_stop_hour = int(stop_hour) if stop_hour and stop_hour.strip() else None
-        parsed_stop_minute = int(stop_minute) if stop_minute and stop_minute.strip() else None
+        # Parse stop times
+        parsed_stop_hour = int(stop_hour) if stop_hour and str(stop_hour).strip() else None
+        parsed_stop_minute = int(stop_minute) if stop_minute and str(stop_minute).strip() else None
         
         # Get playlist name from Spotify API
         playlist_name = get_playlist_name(playlist_uri)
@@ -3055,6 +3121,7 @@ async def set_alarm(
             "dow": ",".join(dow),  # Store as comma-separated string
             "volume": volume,
             "shuffle": shuffle,
+            "fallback": fallback_bool,
             "active": True,
             "recurring": True,
             "created_at": datetime.now().isoformat()
@@ -3071,6 +3138,7 @@ async def set_alarm(
             alarm["stop_minute"] = parsed_stop_minute
         
         alarms.append(alarm)
+        logger.info(f"set_alarm saved alarm {alarm['id']} fallback={alarm.get('fallback')}")
         
         # Don't clear device cache - devices don't change when alarms change
         
@@ -3171,7 +3239,7 @@ async def stop_current_playback():
                 return {"status": "info", "message": "No active device found"}
             elif e.http_status == 401:
                 logger.error(f"401 Unauthorized stopping playback - token expired or invalid")
-                _reset_spotify_client()
+                _reset_spotify_client_on_401()
                 raise HTTPException(status_code=401, detail="Spotify authentication expired. Please re-authenticate.")
             else:
                 logger.error(f"Spotify API error stopping playback (HTTP {e.http_status}): {e}")

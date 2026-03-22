@@ -49,9 +49,12 @@ class TokenManager:
         return data_dir / "token.json"
 
     def _save_token_to_file(self, token_info: Dict[str, Any]) -> None:
+        """Save token atomically to avoid corruption from concurrent writes."""
         try:
             token_file = self._token_file_path()
-            token_file.write_text(json.dumps(token_info, indent=2))
+            tmp_path = token_file.with_suffix(".tmp")
+            tmp_path.write_text(json.dumps(token_info, indent=2))
+            tmp_path.replace(token_file)
         except Exception as exc:
             logger.debug(f"Failed to persist Spotify token to file: {exc}")
 
