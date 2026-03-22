@@ -29,7 +29,7 @@ class TokenManager:
         self._token_info: Optional[Dict[str, Any]] = None
         self._token_lock = threading.Lock()
         self._last_refresh_ts: float = 0.0
-        self._refresh_margin_s = 120.0
+        self._refresh_margin_s = 300.0  # Refresh 5 min before expiry (access tokens ~1h)
 
     def _create_oauth_manager(self) -> SpotifyOAuth:
         """Create SpotifyOAuth manager."""
@@ -44,9 +44,10 @@ class TokenManager:
         return self._oauth
 
     def _token_file_path(self) -> Path:
-        data_dir = Path(os.environ.get("DATA_DIR", "/data/wakeify/data"))
-        data_dir.mkdir(parents=True, exist_ok=True)
-        return data_dir / "token.json"
+        """Use same path as OAuth cache_path for consistency."""
+        path = Path(self.auth_config.access_token_cache)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        return path
 
     def _save_token_to_file(self, token_info: Dict[str, Any]) -> None:
         """Save token atomically to avoid corruption from concurrent writes."""
@@ -55,6 +56,10 @@ class TokenManager:
             tmp_path = token_file.with_suffix(".tmp")
             tmp_path.write_text(json.dumps(token_info, indent=2))
             tmp_path.replace(token_file)
+            try:
+                os.chmod(str(token_file), 0o600)
+            except OSError:
+                pass
         except Exception as exc:
             logger.debug(f"Failed to persist Spotify token to file: {exc}")
 
@@ -137,19 +142,31 @@ class TokenManager:
 
     def _load_token_from_file(self) -> Optional[Dict[str, Any]]:
         """Load token from existing token.json file."""
-        try:
+        def _parse() -> Optional[Dict[str, Any]]:
             token_file = self._token_file_path()
-            if token_file.exists():
-                token_data = json.loads(token_file.read_text())
-                if not isinstance(token_data, dict):
-                    return None
-                if token_data.get("expires_at", 0) > time.time():
-                    return token_data
-                if "refresh_token" in token_data:
-                    return token_data
+            if not token_file.exists():
+                return None
+            token_data = json.loads(token_file.read_text())
+            if not isinstance(token_data, dict):
+                return None
+            if token_data.get("expires_at", 0) > time.time():
+                return token_data
+            if "refresh_token" in token_data:
+                return token_data
+            return None
+
+        try:
+            return _parse()
+        except json.JSONDecodeError:
+            time.sleep(0.5)  # Brief delay in case of concurrent write
+            try:
+                return _parse()
+            except Exception as e:
+                logger.error(f"Failed to load token from file: {e}")
+                return None
         except Exception as e:
             logger.error(f"Failed to load token from file: {e}")
-        return None
+            return None
 
     def get_access_token(self) -> str:
         """Get valid access token, refreshing if necessary."""

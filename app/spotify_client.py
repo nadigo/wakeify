@@ -29,13 +29,17 @@ def load_token_simple() -> Optional[Dict[str, Any]]:
         logger.error(f"Failed to load token: {e}")
     return None
 
+# Refresh token 5 min before expiry (access tokens last ~1h); keeps token stable
+REFRESH_MARGIN_S = 300
+
+
 def refresh_token_simple(token: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     """Refresh access token using refresh token"""
     if not token or 'refresh_token' not in token:
         return None
     
-    # Check if token needs refresh (60 seconds before expiry)
-    if time.time() <= token.get("expires_at", 0) - 60:
+    # Check if token needs refresh (5 min before expiry)
+    if time.time() <= token.get("expires_at", 0) - REFRESH_MARGIN_S:
         return token
     
     import spotipy
@@ -61,6 +65,9 @@ def refresh_token_simple(token: Optional[Dict[str, Any]]) -> Optional[Dict[str, 
         try:
             new_token = sp_oauth.refresh_access_token(token['refresh_token'])
             if new_token:
+                # Spotify often omits refresh_token on refresh; preserve it for long-term stability
+                if 'refresh_token' not in new_token:
+                    new_token['refresh_token'] = token['refresh_token']
                 save_token_simple(new_token)
                 return new_token
         except Exception as e:
@@ -83,6 +90,10 @@ def save_token_simple(token: Dict[str, Any]) -> None:
         with open(tmp_path, "w") as f:
             json.dump(token, f, indent=2)
         os.replace(tmp_path, TOKEN_FILE)
+        try:
+            os.chmod(TOKEN_FILE, 0o600)
+        except OSError:
+            pass
     except Exception as e:
         logger.error(f"Failed to save token: {e}")
 

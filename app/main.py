@@ -418,16 +418,33 @@ def _try_spotify_token_refresh() -> bool:
     Attempt to refresh the Spotify token manually. Called before reset on 401.
     Returns True if refresh succeeded (caller should NOT reset), False otherwise.
     """
+    def _load_token_from_file():
+        if TOKEN_FILE.exists():
+            with open(TOKEN_FILE, "r") as f:
+                return json.load(f)
+        return None
+
     try:
         token_info = sp_oauth.get_cached_token()
-        if not token_info and TOKEN_FILE.exists():
-            with open(TOKEN_FILE, "r") as f:
-                token_info = json.load(f)
+        if not token_info:
+            try:
+                token_info = _load_token_from_file()
+            except json.JSONDecodeError:
+                time.sleep(0.5)  # Brief delay in case of concurrent write
+                try:
+                    token_info = _load_token_from_file()
+                except Exception:
+                    token_info = None
         refresh_token = token_info.get("refresh_token") if token_info else None
         if not refresh_token:
             return False
         new_token = sp_oauth.refresh_access_token(refresh_token)
         if new_token:
+            # Spotify often omits refresh_token on refresh; preserve for long-term stability
+            if "refresh_token" not in new_token:
+                new_token["refresh_token"] = refresh_token
+            from spotify_client import save_token_simple
+            save_token_simple(new_token)
             logger.info("Spotify token refreshed successfully after 401 (avoiding reset)")
             return True
     except Exception as e:
@@ -1915,16 +1932,27 @@ def background_device_registration():
 
 
 def background_spotify_token_refresh():
-    """Proactively refresh Spotify token every 45 min to avoid expiry during idle (tokens expire in ~1h)."""
-    TOKEN_REFRESH_INTERVAL = 2700  # 45 minutes
+    """Proactively refresh Spotify token every 30 min to avoid expiry during idle (tokens expire in ~1h)."""
+    TOKEN_REFRESH_INTERVAL = 1800  # 30 minutes - refresh well before 1h expiry
+    INITIAL_DELAY = 180  # 3 min - warm token sooner after startup/restart
+    first_run = True
     while running:
         try:
-            time.sleep(TOKEN_REFRESH_INTERVAL)
+            time.sleep(INITIAL_DELAY if first_run else TOKEN_REFRESH_INTERVAL)
+            first_run = False
+            # Explicitly refresh and persist token (preserves refresh_token; refreshes 5 min before expiry)
+            try:
+                from spotify_client import load_token_simple, refresh_token_simple
+                token = load_token_simple()
+                if token and refresh_token_simple(token):
+                    logger.debug("Spotify token proactively refreshed and saved")
+            except Exception as e:
+                logger.debug(f"Proactive token refresh skipped: {e}")
+            # Validate with a light API call; recover on 401
             sp = get_spotify_client()
             if sp:
                 try:
                     _retry_spotify_api(lambda: sp.current_user(), max_retries=2)
-                    logger.debug("Spotify token kept warm (proactive refresh)")
                 except (EOFError, spotipy.SpotifyException) as e:
                     if isinstance(e, spotipy.SpotifyException) and e.http_status == 401:
                         _reset_spotify_client_on_401()
@@ -1952,10 +1980,12 @@ def background_cache_refresh():
             try:
                 from alarm_playback.zeroconf_client import check_device_health
                 from alarm_playback.discovery import discover_all_connect_devices
-                
+                from device_registry import DeviceRegistry
+
+                device_registry = DeviceRegistry(alarm_config)
                 devices_list = []
                 device_names_seen = set()
-                
+
                 # Add devices from config - refresh names from getInfo (with caching)
                 if alarm_config.targets:
                     current_time = time.time()
@@ -1963,7 +1993,7 @@ def background_cache_refresh():
                         # Check friendly name cache first
                         cache_key = (device.ip, device.port)
                         fresh_name = device.name  # Default to saved name
-                        
+
                         # Use cached friendly name if available and fresh
                         if cache_key in friendly_name_cache:
                             cached_name, cached_time = friendly_name_cache[cache_key]
@@ -1972,12 +2002,10 @@ def background_cache_refresh():
                             else:
                                 # Cache expired, remove it
                                 del friendly_name_cache[cache_key]
-                        
+
                         # Only call getInfo if not cached or cache expired
                         if cache_key not in friendly_name_cache:
                             try:
-                                from device_registry import DeviceRegistry
-                                device_registry = DeviceRegistry(alarm_config)
                                 from alarm_playback.discovery import DiscoveryResult
                                 discovery_result = DiscoveryResult(
                                     instance_name=device.name,
@@ -2049,9 +2077,7 @@ def background_cache_refresh():
                     # Only call getInfo if not cached
                     if not dev_name:
                         try:
-                            if alarm_config:
-                                from device_registry import DeviceRegistry
-                                device_registry = DeviceRegistry(alarm_config)
+                            if device_registry:
                                 dev_name = device_registry._extract_friendly_name(dev)
                                 if dev_name:
                                     # Cache the friendly name
