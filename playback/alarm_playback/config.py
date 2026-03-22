@@ -33,11 +33,14 @@ class SpotifyAuth(BaseModel):
         if not refresh_token:
             try:
                 import json
-                token_file = os.path.join(DATA_DIR, "token.json")
-                if os.path.exists(token_file):
-                    with open(token_file, 'r') as f:
-                        token_data = json.load(f)
-                        refresh_token = token_data.get("refresh_token", "")
+                from alarm_playback.token_storage import token_file_lock, TOKEN_FILE_PATH
+
+                token_file = TOKEN_FILE_PATH
+                with token_file_lock:
+                    if os.path.exists(token_file):
+                        with open(token_file, "r") as f:
+                            token_data = json.load(f)
+                            refresh_token = token_data.get("refresh_token", "")
             except Exception as e:
                 logger.warning(f"Could not load refresh token from file: {e}")
         

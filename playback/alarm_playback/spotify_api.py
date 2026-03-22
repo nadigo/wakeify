@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import random
+import shutil
 import threading
 import time
 from collections import OrderedDict
@@ -15,8 +16,17 @@ from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_ex
 
 from alarm_playback.config import SpotifyAuth
 from alarm_playback.models import CloudDevice
+from alarm_playback.token_storage import token_file_lock
 
 logger = logging.getLogger(__name__)
+
+
+def _normalize_token_for_save(token_info: Dict[str, Any]) -> Dict[str, Any]:
+    """Ensure token has expires_at for robust refresh logic. Spotify API returns expires_in."""
+    out = dict(token_info)
+    if not out.get("expires_at") and out.get("expires_in") is not None:
+        out["expires_at"] = time.time() + int(out["expires_in"])
+    return out
 
 
 class TokenManager:
@@ -49,19 +59,42 @@ class TokenManager:
         path.parent.mkdir(parents=True, exist_ok=True)
         return path
 
-    def _save_token_to_file(self, token_info: Dict[str, Any]) -> None:
-        """Save token atomically to avoid corruption from concurrent writes."""
-        try:
-            token_file = self._token_file_path()
-            tmp_path = token_file.with_suffix(".tmp")
-            tmp_path.write_text(json.dumps(token_info, indent=2))
-            tmp_path.replace(token_file)
+    def _delete_token_file_on_invalid_grant(self, err_msg: str) -> None:
+        """On invalid_grant (user revoked or token expired), remove token so UI prompts re-auth."""
+        self._token_info = None
+        self._spotify = None
+        with token_file_lock:
             try:
-                os.chmod(str(token_file), 0o600)
+                path = self._token_file_path()
+                if path.exists():
+                    path.unlink()
+                    logger.warning(
+                        "Removed token file after invalid_grant (user revoked or token expired). "
+                        "Re-authenticate via Connect Spotify."
+                    )
             except OSError:
                 pass
-        except Exception as exc:
-            logger.debug(f"Failed to persist Spotify token to file: {exc}")
+
+    def _save_token_to_file(self, token_info: Dict[str, Any]) -> None:
+        """Save token atomically with backup; use shared lock for coordination with spotify_client."""
+        with token_file_lock:
+            try:
+                token_info = _normalize_token_for_save(token_info)
+                token_file = self._token_file_path()
+                tmp_path = token_file.with_suffix(".tmp")
+                tmp_path.write_text(json.dumps(token_info, indent=2))
+                if token_file.exists():
+                    try:
+                        shutil.copy2(str(token_file), str(token_file) + ".bak")
+                    except OSError:
+                        pass
+                tmp_path.replace(token_file)
+                try:
+                    os.chmod(str(token_file), 0o600)
+                except OSError:
+                    pass
+            except Exception as exc:
+                logger.debug(f"Failed to persist Spotify token to file: {exc}")
 
     def _ensure_token_info(self, force_refresh: bool = False) -> Tuple[Dict[str, Any], bool]:
         """Ensure we have a non-expired token_info payload."""
@@ -80,6 +113,8 @@ class TokenManager:
                             refreshed = True
                             logger.info("Successfully refreshed Spotify token from environment refresh token")
                         except Exception as exc:
+                            if "invalid_grant" in str(exc).lower():
+                                self._delete_token_file_on_invalid_grant(str(exc))
                             logger.error(f"Failed to refresh Spotify token from environment: {exc}")
                             raise
                     elif not token_info:
@@ -116,6 +151,8 @@ class TokenManager:
                             raise ValueError("Empty token payload on refresh")
                         logger.debug("Spotify token refreshed due to expiry window")
                     except Exception as exc:
+                        if "invalid_grant" in str(exc).lower():
+                            self._delete_token_file_on_invalid_grant(str(exc))
                         logger.error(f"Failed to refresh Spotify token using refresh token: {exc}")
                         raise
 
@@ -141,7 +178,7 @@ class TokenManager:
         return self._spotify
 
     def _load_token_from_file(self) -> Optional[Dict[str, Any]]:
-        """Load token from existing token.json file."""
+        """Load token from existing token.json file (uses shared lock for coordination)."""
         def _parse() -> Optional[Dict[str, Any]]:
             token_file = self._token_file_path()
             if not token_file.exists():
@@ -155,18 +192,19 @@ class TokenManager:
                 return token_data
             return None
 
-        try:
-            return _parse()
-        except json.JSONDecodeError:
-            time.sleep(0.5)  # Brief delay in case of concurrent write
+        with token_file_lock:
             try:
                 return _parse()
+            except json.JSONDecodeError:
+                time.sleep(0.5)
+                try:
+                    return _parse()
+                except Exception as e:
+                    logger.error(f"Failed to load token from file: {e}")
+                    return None
             except Exception as e:
                 logger.error(f"Failed to load token from file: {e}")
                 return None
-        except Exception as e:
-            logger.error(f"Failed to load token from file: {e}")
-            return None
 
     def get_access_token(self) -> str:
         """Get valid access token, refreshing if necessary."""

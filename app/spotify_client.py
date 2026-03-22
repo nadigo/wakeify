@@ -2,35 +2,44 @@
 Spotify API client bridge between existing token management and playback module
 """
 
-import logging
-import time
 import json
+import logging
 import os
+import shutil
+import time
 from typing import List, Optional, Dict, Any
 
 # Import playback module components
 from alarm_playback.spotify_api import SpotifyApiWrapper, TokenManager
 from alarm_playback.models import CloudDevice
+from alarm_playback.token_storage import TOKEN_FILE_PATH as TOKEN_FILE, token_file_lock
 
 from alarm_config import AlarmSystemConfig
 
 logger = logging.getLogger(__name__)
 
-# Token file path - use same path as main.py
-TOKEN_FILE = os.path.join(os.environ.get("BASE_DIR", "/data/wakeify"), "data", "token.json")
-
-def load_token_simple() -> Optional[Dict[str, Any]]:
-    """Load token from file"""
-    try:
-        if os.path.exists(TOKEN_FILE):
-            with open(TOKEN_FILE, 'r') as f:
-                return json.load(f)
-    except Exception as e:
-        logger.error(f"Failed to load token: {e}")
-    return None
-
 # Refresh token 5 min before expiry (access tokens last ~1h); keeps token stable
 REFRESH_MARGIN_S = 300
+
+
+def _normalize_token_for_save(token: Dict[str, Any]) -> Dict[str, Any]:
+    """Ensure token has expires_at for robust refresh logic. Spotify API returns expires_in."""
+    token = dict(token)
+    if not token.get("expires_at") and token.get("expires_in") is not None:
+        token["expires_at"] = time.time() + int(token["expires_in"])
+    return token
+
+
+def load_token_simple() -> Optional[Dict[str, Any]]:
+    """Load token from file."""
+    with token_file_lock:
+        try:
+            if os.path.exists(TOKEN_FILE):
+                with open(TOKEN_FILE, 'r') as f:
+                    return json.load(f)
+        except Exception as e:
+            logger.error(f"Failed to load token: {e}")
+        return None
 
 
 def refresh_token_simple(token: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
@@ -68,7 +77,8 @@ def refresh_token_simple(token: Optional[Dict[str, Any]]) -> Optional[Dict[str, 
                 # Spotify often omits refresh_token on refresh; preserve it for long-term stability
                 if 'refresh_token' not in new_token:
                     new_token['refresh_token'] = token['refresh_token']
-                save_token_simple(new_token)
+                # Spotify API returns expires_in; ensure expires_at for robust refresh logic
+                save_token_simple(_normalize_token_for_save(new_token))
                 return new_token
         except Exception as e:
             last_error = e
@@ -76,6 +86,17 @@ def refresh_token_simple(token: Optional[Dict[str, Any]]) -> Optional[Dict[str, 
             is_auth_error = "401" in err_str or "invalid_grant" in err_str or "invalid_client" in err_str
             is_retryable = "timeout" in err_str or "connection" in err_str or "429" in err_str
             if is_auth_error or not is_retryable or attempt >= 2:
+                if "invalid_grant" in err_str:
+                    with token_file_lock:
+                        try:
+                            if os.path.exists(TOKEN_FILE):
+                                os.remove(TOKEN_FILE)
+                                logger.warning(
+                                    "Removed token file after invalid_grant (user revoked or token expired). "
+                                    "Re-authenticate via Connect Spotify."
+                                )
+                        except OSError:
+                            pass
                 logger.error(f"Failed to refresh token: {e}")
                 return None
             time.sleep(1.0 * (attempt + 1))
@@ -85,17 +106,25 @@ def refresh_token_simple(token: Optional[Dict[str, Any]]) -> Optional[Dict[str, 
 
 def save_token_simple(token: Dict[str, Any]) -> None:
     """Save token to file atomically to avoid corruption from concurrent writes."""
-    try:
-        tmp_path = TOKEN_FILE + ".tmp"
-        with open(tmp_path, "w") as f:
-            json.dump(token, f, indent=2)
-        os.replace(tmp_path, TOKEN_FILE)
+    with token_file_lock:
         try:
-            os.chmod(TOKEN_FILE, 0o600)
-        except OSError:
-            pass
-    except Exception as e:
-        logger.error(f"Failed to save token: {e}")
+            token = _normalize_token_for_save(token)
+            tmp_path = TOKEN_FILE + ".tmp"
+            with open(tmp_path, "w") as f:
+                json.dump(token, f, indent=2)
+            # Backup current token before overwrite (recovery from corruption)
+            if os.path.exists(TOKEN_FILE):
+                try:
+                    shutil.copy2(TOKEN_FILE, TOKEN_FILE + ".bak")
+                except OSError:
+                    pass
+            os.replace(tmp_path, TOKEN_FILE)
+            try:
+                os.chmod(TOKEN_FILE, 0o600)
+            except OSError:
+                pass
+        except Exception as e:
+            logger.error(f"Failed to save token: {e}")
 
 
 class AlarmSpotifyClient:

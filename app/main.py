@@ -257,29 +257,32 @@ def _validate_token_file() -> bool:
     Returns:
         True if token file is valid, False otherwise
     """
-    if not TOKEN_FILE.exists():
-        return False
-    
-    # Check if file is empty
-    if TOKEN_FILE.stat().st_size == 0:
-        logger.warning(f"Token file {TOKEN_FILE} is empty (0 bytes). Spotipy will handle this.")
-        return False
-    
-    # Check if file contains valid JSON
-    try:
-        with open(TOKEN_FILE, 'r') as f:
-            content = f.read().strip()
-            if not content:
-                logger.warning(f"Token file {TOKEN_FILE} appears to be empty after reading.")
-                return False
-            json.loads(content)  # Validate JSON
-    except json.JSONDecodeError as e:
-        logger.warning(f"Token file {TOKEN_FILE} contains invalid JSON: {e}. Spotipy will handle this.")
-        return False
-    except Exception as e:
-        logger.error(f"Error validating token file: {e}")
-        return False
-    
+    from alarm_playback.token_storage import token_file_lock
+
+    with token_file_lock:
+        if not TOKEN_FILE.exists():
+            return False
+
+        # Check if file is empty
+        if TOKEN_FILE.stat().st_size == 0:
+            logger.warning(f"Token file {TOKEN_FILE} is empty (0 bytes). Spotipy will handle this.")
+            return False
+
+        # Check if file contains valid JSON
+        try:
+            with open(TOKEN_FILE, "r") as f:
+                content = f.read().strip()
+                if not content:
+                    logger.warning(f"Token file {TOKEN_FILE} appears to be empty after reading.")
+                    return False
+                json.loads(content)  # Validate JSON
+        except json.JSONDecodeError as e:
+            logger.warning(f"Token file {TOKEN_FILE} contains invalid JSON: {e}. Spotipy will handle this.")
+            return False
+        except Exception as e:
+            logger.error(f"Error validating token file: {e}")
+            return False
+
     return True
 
 def _invalidate_spotify_caches():
@@ -417,37 +420,39 @@ def _try_spotify_token_refresh() -> bool:
     """
     Attempt to refresh the Spotify token manually. Called before reset on 401.
     Returns True if refresh succeeded (caller should NOT reset), False otherwise.
+    On invalid_grant, deletes token file so UI prompts re-auth.
     """
-    def _load_token_from_file():
-        if TOKEN_FILE.exists():
-            with open(TOKEN_FILE, "r") as f:
-                return json.load(f)
-        return None
-
     try:
+        from spotify_client import load_token_simple, save_token_simple
+
         token_info = sp_oauth.get_cached_token()
         if not token_info:
-            try:
-                token_info = _load_token_from_file()
-            except json.JSONDecodeError:
-                time.sleep(0.5)  # Brief delay in case of concurrent write
-                try:
-                    token_info = _load_token_from_file()
-                except Exception:
-                    token_info = None
+            token_info = load_token_simple()
         refresh_token = token_info.get("refresh_token") if token_info else None
         if not refresh_token:
             return False
         new_token = sp_oauth.refresh_access_token(refresh_token)
         if new_token:
-            # Spotify often omits refresh_token on refresh; preserve for long-term stability
             if "refresh_token" not in new_token:
                 new_token["refresh_token"] = refresh_token
-            from spotify_client import save_token_simple
             save_token_simple(new_token)
             logger.info("Spotify token refreshed successfully after 401 (avoiding reset)")
             return True
     except Exception as e:
+        err_str = str(e).lower()
+        if "invalid_grant" in err_str:
+            from alarm_playback.token_storage import token_file_lock
+
+            with token_file_lock:
+                try:
+                    if TOKEN_FILE.exists():
+                        TOKEN_FILE.unlink()
+                        logger.warning(
+                            "Removed token file after invalid_grant (user revoked or token expired). "
+                            "Re-authenticate via Connect Spotify."
+                        )
+                except OSError:
+                    pass
         logger.debug(f"Manual token refresh failed (will reset): {e}")
     return False
 
@@ -625,9 +630,20 @@ def run_health_check() -> Dict[str, Any]:
     }
     
     try:
-        # Check Spotify connection
+        # Check Spotify connection (try token refresh first if client unavailable - aligns with UI)
         try:
             sp = get_spotify_client()
+            if not sp:
+                # Try proactive refresh - token may have expired; UI may have succeeded with different timing
+                try:
+                    from spotify_client import load_token_simple, refresh_token_simple
+                    token = load_token_simple()
+                    if token and refresh_token_simple(token):
+                        _reset_spotify_client()
+                        sp = get_spotify_client()
+                        logger.info("Health check: token refreshed, retrying Spotify connection")
+                except Exception as refresh_err:
+                    logger.debug(f"Health check token refresh failed: {refresh_err}")
             if sp:
                 results["spotify_connection"]["token_valid"] = True
                 results["spotify_connection"]["status"] = "connected"
@@ -644,6 +660,22 @@ def run_health_check() -> Dict[str, Any]:
                     results["spotify_connection"]["status"] = "api_error"
                     results["issues"].append(f"Spotify API not accessible: {e}")
                     logger.warning(f"Spotify API not accessible: {e}")
+                    # If 401, try token refresh and retry once (align with UI recovery)
+                    if "401" in str(e):
+                        if _try_spotify_token_refresh():
+                            try:
+                                _reset_spotify_client()
+                                sp = get_spotify_client()
+                                if sp:
+                                    devices_response = _retry_spotify_api(lambda: sp.devices(), max_retries=2)
+                                    spotify_devices = devices_response.get('devices', [])
+                                    results["spotify_connection"]["api_accessible"] = True
+                                    results["spotify_connection"]["status"] = "connected"
+                                    results["spotify_connection"]["error"] = None
+                                    results["issues"] = [i for i in results["issues"] if "Spotify API not accessible" not in i]
+                                    logger.info("Health check: recovered from 401 after token refresh")
+                            except Exception:
+                                pass
             else:
                 results["spotify_connection"]["status"] = "disconnected"
                 results["spotify_connection"]["error"] = "No Spotify client available"
@@ -670,6 +702,31 @@ def run_health_check() -> Dict[str, Any]:
             except Exception:
                 pass  # Already handled above
         
+        # Load device profiles for name matching (Spotify may use different names than alarm config)
+        device_profiles = {}
+        try:
+            if DEVICES_FILE.exists():
+                with open(DEVICES_FILE, 'r') as f:
+                    dev_data = json.load(f)
+                dev_list = dev_data.get('devices', dev_data) if isinstance(dev_data, dict) else (dev_data if isinstance(dev_data, list) else [])
+                for d in dev_list:
+                    try:
+                        profile = DeviceProfile(**d)
+                        device_profiles[profile.name.lower().strip()] = profile
+                        if profile.instance_name:
+                            device_profiles[profile.instance_name.lower().strip()] = profile
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        
+        def _matching_names_for_device(device_name: str) -> List[str]:
+            """Return all names that should match this device (from profile or just device_name)."""
+            key = device_name.lower().strip()
+            if key in device_profiles:
+                return [n for n in device_profiles[key].get_all_matching_names() if n]
+            return [device_name]
+        
         # Check each active alarm's device
         for alarm in active_alarms:
             device_name = alarm.get('device_name', DEFAULT_SPEAKER)
@@ -686,46 +743,45 @@ def run_health_check() -> Dict[str, Any]:
                 "issues": []
             }
             
-            # Check if device is in Spotify API
-            if spotify_devices:
+            # Check if device is in Spotify API (use profile's known names for matching)
+            matching_names = {n.lower().strip() for n in _matching_names_for_device(device_name)}
+            if spotify_devices and matching_names:
                 for spotify_device in spotify_devices:
-                    spotify_device_name = spotify_device.get('name', '')
-                    # Case-insensitive matching
-                    if spotify_device_name.lower().strip() == device_name.lower().strip():
+                    spotify_device_name = (spotify_device.get('name') or '').strip()
+                    if spotify_device_name.lower() in matching_names:
                         device_status["available_in_spotify"] = True
                         device_status["is_active"] = spotify_device.get('is_active', False)
                         device_status["device_id"] = spotify_device.get('id')
                         break
             
             if not device_status["available_in_spotify"]:
-                device_status["issues"].append(f"Device '{device_name}' not found in Spotify API")
-                results["issues"].append(f"Alarm '{alarm_id}' ({alarm_time}): Device '{device_name}' not available in Spotify")
+                # Spotify API only returns online devices; off/sleeping devices won't appear
+                device_status["issues"].append(f"Device '{device_name}' not in Spotify list (may be off or sleeping)")
+                # Only add to results.issues when Spotify is connected - otherwise root cause is auth
+                if results["spotify_connection"]["api_accessible"]:
+                    results["issues"].append(f"Alarm '{alarm_id}' ({alarm_time}): Device '{device_name}' not available in Spotify")
             
-            # Optionally check mDNS discovery
+            # Optionally check mDNS discovery (use same name matching as Spotify check)
             try:
                 from alarm_playback.discovery import discover_all_connect_devices
                 discovered_devices = discover_all_connect_devices(timeout_s=2.0)
-                
-                # Try to match device by name
+                mdn_matching = matching_names
                 for discovered in discovered_devices:
-                    discovered_name = discovered.instance_name or ""
-                    # Try to get friendly name if possible
+                    discovered_name = (discovered.instance_name or "").strip()
+                    friendly_name = None
                     try:
                         if alarm_config:
                             from device_registry import DeviceRegistry
                             device_registry = DeviceRegistry(alarm_config)
                             friendly_name = device_registry._extract_friendly_name(discovered)
-                            if friendly_name and friendly_name.lower().strip() == device_name.lower().strip():
-                                device_status["mdns_discoverable"] = True
-                                break
-                            if discovered_name.lower().strip() == device_name.lower().strip():
-                                device_status["mdns_discoverable"] = True
-                                break
                     except Exception:
-                        # Fallback to instance name matching
-                        if discovered_name.lower().strip() == device_name.lower().strip():
+                        pass
+                    for c in [friendly_name, discovered_name]:
+                        if c and c.lower().strip() in mdn_matching:
                             device_status["mdns_discoverable"] = True
                             break
+                    if device_status["mdns_discoverable"]:
+                        break
             except Exception:
                 pass
             
