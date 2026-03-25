@@ -62,11 +62,15 @@ def refresh_token_simple(token: Optional[Dict[str, Any]]) -> Optional[Dict[str, 
         logger.error("Missing Spotify credentials in environment variables")
         return None
 
+    os.makedirs(os.path.dirname(TOKEN_FILE), exist_ok=True)
     sp_oauth = SpotifyOAuth(
         client_id=client_id,
         client_secret=client_secret,
         redirect_uri=redirect_uri,
-        scope="user-read-playback-state user-modify-playback-state user-read-currently-playing playlist-read-private"
+        scope="user-read-playback-state user-modify-playback-state user-read-currently-playing playlist-read-private",
+        cache_path=TOKEN_FILE,
+        open_browser=False,
+        show_dialog=False,
     )
 
     last_error = None

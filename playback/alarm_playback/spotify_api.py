@@ -16,7 +16,7 @@ from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_ex
 
 from alarm_playback.config import SpotifyAuth
 from alarm_playback.models import CloudDevice
-from alarm_playback.token_storage import token_file_lock
+from alarm_playback.token_storage import TOKEN_FILE_PATH, token_file_lock
 
 logger = logging.getLogger(__name__)
 
@@ -44,18 +44,26 @@ class TokenManager:
     def _create_oauth_manager(self) -> SpotifyOAuth:
         """Create SpotifyOAuth manager."""
         if self._oauth is None:
+            cache_path = self._oauth_cache_path()
             self._oauth = SpotifyOAuth(
                 client_id=self.auth_config.client_id,
                 client_secret=self.auth_config.client_secret,
                 redirect_uri=self.auth_config.redirect_uri,
                 scope="user-read-playback-state user-modify-playback-state",
-                cache_path=self.auth_config.access_token_cache,
+                cache_path=cache_path,
+                open_browser=False,
+                show_dialog=False,
             )
         return self._oauth
 
+    def _oauth_cache_path(self) -> str:
+        """Return a stable cache path; never allow Spotipy to fall back to `.cache`."""
+        raw_path = (self.auth_config.access_token_cache or "").strip()
+        return raw_path or TOKEN_FILE_PATH
+
     def _token_file_path(self) -> Path:
         """Use same path as OAuth cache_path for consistency."""
-        path = Path(self.auth_config.access_token_cache)
+        path = Path(self._oauth_cache_path())
         path.parent.mkdir(parents=True, exist_ok=True)
         return path
 
