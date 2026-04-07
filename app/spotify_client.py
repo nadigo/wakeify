@@ -12,7 +12,11 @@ from typing import List, Optional, Dict, Any
 # Import playback module components
 from alarm_playback.spotify_api import SpotifyApiWrapper, TokenManager
 from alarm_playback.models import CloudDevice
-from alarm_playback.token_storage import TOKEN_FILE_PATH as TOKEN_FILE, token_file_lock
+from alarm_playback.token_storage import (
+    TOKEN_FILE_PATH as TOKEN_FILE,
+    SPOTIFY_OAUTH_SCOPE,
+    token_file_lock,
+)
 
 from alarm_config import AlarmSystemConfig
 
@@ -23,10 +27,12 @@ REFRESH_MARGIN_S = 300
 
 
 def _normalize_token_for_save(token: Dict[str, Any]) -> Dict[str, Any]:
-    """Ensure token has expires_at for robust refresh logic. Spotify API returns expires_in."""
+    """Ensure token has expires_at and scope (Spotipy rejects cache without scope)."""
     token = dict(token)
     if not token.get("expires_at") and token.get("expires_in") is not None:
         token["expires_at"] = time.time() + int(token["expires_in"])
+    if not token.get("scope") or not str(token.get("scope", "")).strip():
+        token["scope"] = SPOTIFY_OAUTH_SCOPE
     return token
 
 
@@ -49,6 +55,9 @@ def refresh_token_simple(token: Optional[Dict[str, Any]]) -> Optional[Dict[str, 
     
     # Check if token needs refresh (5 min before expiry)
     if time.time() <= token.get("expires_at", 0) - REFRESH_MARGIN_S:
+        # Spotipy validate_token() needs scope in the cache file; persist if still missing
+        if not token.get("scope") or not str(token.get("scope", "")).strip():
+            save_token_simple(token)
         return token
     
     import spotipy
@@ -67,7 +76,7 @@ def refresh_token_simple(token: Optional[Dict[str, Any]]) -> Optional[Dict[str, 
         client_id=client_id,
         client_secret=client_secret,
         redirect_uri=redirect_uri,
-        scope="user-read-playback-state user-modify-playback-state user-read-currently-playing playlist-read-private",
+        scope=SPOTIFY_OAUTH_SCOPE,
         cache_path=TOKEN_FILE,
         open_browser=False,
         show_dialog=False,
@@ -81,7 +90,11 @@ def refresh_token_simple(token: Optional[Dict[str, Any]]) -> Optional[Dict[str, 
                 # Spotify often omits refresh_token on refresh; preserve it for long-term stability
                 if 'refresh_token' not in new_token:
                     new_token['refresh_token'] = token['refresh_token']
-                # Spotify API returns expires_in; ensure expires_at for robust refresh logic
+                # Preserve scope — refresh responses often omit it; missing scope breaks Spotipy validate_token
+                if not new_token.get('scope') or not str(new_token.get('scope', '')).strip():
+                    if token.get('scope'):
+                        new_token['scope'] = token['scope']
+                # Spotify API returns expires_in; ensure expires_at + scope for robust refresh logic
                 save_token_simple(_normalize_token_for_save(new_token))
                 return new_token
         except Exception as e:
@@ -91,16 +104,10 @@ def refresh_token_simple(token: Optional[Dict[str, Any]]) -> Optional[Dict[str, 
             is_retryable = "timeout" in err_str or "connection" in err_str or "429" in err_str
             if is_auth_error or not is_retryable or attempt >= 2:
                 if "invalid_grant" in err_str:
-                    with token_file_lock:
-                        try:
-                            if os.path.exists(TOKEN_FILE):
-                                os.remove(TOKEN_FILE)
-                                logger.warning(
-                                    "Removed token file after invalid_grant (user revoked or token expired). "
-                                    "Re-authenticate via Connect Spotify."
-                                )
-                        except OSError:
-                            pass
+                    logger.warning(
+                        "Token refresh returned invalid_grant; keeping token file unchanged. "
+                        "Use explicit disconnect to clear credentials before reconnecting."
+                    )
                 logger.error(f"Failed to refresh token: {e}")
                 return None
             time.sleep(1.0 * (attempt + 1))

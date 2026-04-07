@@ -5,12 +5,57 @@ Provides a process-wide lock for token file operations so spotify_client and
 TokenManager (spotify_api) can safely read/write the same token.json without races.
 """
 
+import json
+import logging
 import os
 import threading
+
+logger = logging.getLogger(__name__)
 
 BASE_DIR = os.getenv("BASE_DIR", "/data/wakeify")
 TOKEN_FILE_PATH = os.path.join(BASE_DIR, "data", "token.json")
 
+# Must match SpotifyOAuth scope in app/main.py. Spotipy validate_token() returns None
+# if "scope" is missing from the cache file, then falls through to interactive OAuth → EOFError in Docker.
+SPOTIFY_OAUTH_SCOPE = (
+    "user-read-playback-state user-modify-playback-state "
+    "user-read-currently-playing playlist-read-private"
+)
+
 # Process-wide lock for token file read/write (prevents races between background
 # refresh, health check, and playback token operations)
 token_file_lock = threading.Lock()
+
+
+def repair_token_scope_if_missing() -> bool:
+    """
+    If token.json has no usable scope string, Spotipy treats the cache as invalid and
+    tries stdin OAuth (blocked in containers → EOFError). Inject the app scope.
+    """
+    if not os.path.isfile(TOKEN_FILE_PATH):
+        return False
+    with token_file_lock:
+        try:
+            with open(TOKEN_FILE_PATH, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                return False
+            scope_val = data.get("scope")
+            if scope_val is not None and str(scope_val).strip():
+                return False
+            data["scope"] = SPOTIFY_OAUTH_SCOPE
+            tmp_path = TOKEN_FILE_PATH + ".tmp"
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2)
+            os.replace(tmp_path, TOKEN_FILE_PATH)
+            try:
+                os.chmod(TOKEN_FILE_PATH, 0o600)
+            except OSError:
+                pass
+            logger.warning(
+                "Repaired token.json: added missing OAuth scope (avoids Spotipy interactive auth / EOFError)"
+            )
+            return True
+        except Exception as exc:
+            logger.debug("Token scope repair skipped: %s", exc)
+            return False

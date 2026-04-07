@@ -16,16 +16,18 @@ from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_ex
 
 from alarm_playback.config import SpotifyAuth
 from alarm_playback.models import CloudDevice
-from alarm_playback.token_storage import TOKEN_FILE_PATH, token_file_lock
+from alarm_playback.token_storage import SPOTIFY_OAUTH_SCOPE, TOKEN_FILE_PATH, token_file_lock
 
 logger = logging.getLogger(__name__)
 
 
 def _normalize_token_for_save(token_info: Dict[str, Any]) -> Dict[str, Any]:
-    """Ensure token has expires_at for robust refresh logic. Spotify API returns expires_in."""
+    """Ensure token has expires_at and scope (Spotipy cache validation requires scope)."""
     out = dict(token_info)
     if not out.get("expires_at") and out.get("expires_in") is not None:
         out["expires_at"] = time.time() + int(out["expires_in"])
+    if not out.get("scope") or not str(out.get("scope", "")).strip():
+        out["scope"] = SPOTIFY_OAUTH_SCOPE
     return out
 
 
@@ -67,21 +69,14 @@ class TokenManager:
         path.parent.mkdir(parents=True, exist_ok=True)
         return path
 
-    def _delete_token_file_on_invalid_grant(self, err_msg: str) -> None:
-        """On invalid_grant (user revoked or token expired), remove token so UI prompts re-auth."""
+    def _handle_invalid_grant(self, err_msg: str) -> None:
+        """On invalid_grant, clear in-memory auth state but keep token file for explicit disconnect flow."""
         self._token_info = None
         self._spotify = None
-        with token_file_lock:
-            try:
-                path = self._token_file_path()
-                if path.exists():
-                    path.unlink()
-                    logger.warning(
-                        "Removed token file after invalid_grant (user revoked or token expired). "
-                        "Re-authenticate via Connect Spotify."
-                    )
-            except OSError:
-                pass
+        logger.warning(
+            "Spotify OAuth returned invalid_grant; keeping token file unchanged. "
+            "Use explicit disconnect to clear credentials before reconnecting."
+        )
 
     def _save_token_to_file(self, token_info: Dict[str, Any]) -> None:
         """Save token atomically with backup; use shared lock for coordination with spotify_client."""
@@ -122,7 +117,7 @@ class TokenManager:
                             logger.info("Successfully refreshed Spotify token from environment refresh token")
                         except Exception as exc:
                             if "invalid_grant" in str(exc).lower():
-                                self._delete_token_file_on_invalid_grant(str(exc))
+                                self._handle_invalid_grant(str(exc))
                             logger.error(f"Failed to refresh Spotify token from environment: {exc}")
                             raise
                     elif not token_info:
@@ -160,7 +155,7 @@ class TokenManager:
                         logger.debug("Spotify token refreshed due to expiry window")
                     except Exception as exc:
                         if "invalid_grant" in str(exc).lower():
-                            self._delete_token_file_on_invalid_grant(str(exc))
+                            self._handle_invalid_grant(str(exc))
                         logger.error(f"Failed to refresh Spotify token using refresh token: {exc}")
                         raise
 

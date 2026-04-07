@@ -52,6 +52,7 @@ except Exception:
 # Import the comprehensive playback engine
 from alarm_playback import AlarmPlaybackEngine
 from alarm_playback.config import AlarmPlaybackConfig, DeviceProfile
+from alarm_playback.token_storage import SPOTIFY_OAUTH_SCOPE, repair_token_scope_if_missing
 
 
 # Import APScheduler for better scheduling
@@ -182,7 +183,7 @@ sp_oauth = SpotifyOAuth(
     client_id=SPOTIFY_CLIENT_ID,
     client_secret=SPOTIFY_CLIENT_SECRET,
     redirect_uri=SPOTIFY_REDIRECT_URI,
-    scope="user-read-playback-state user-modify-playback-state user-read-currently-playing playlist-read-private",
+    scope=SPOTIFY_OAUTH_SCOPE,
     cache_path=str(TOKEN_FILE),  # Spotipy will manage this file automatically
     open_browser=False,
     show_dialog=False,  # Avoid forcing re-consent; token refresh works without it
@@ -317,28 +318,53 @@ def _check_token_exists() -> bool:
     """
     return _validate_token_file()
 
-def _retry_spotify_api(func, max_retries: int = 3, base_delay: float = 1.0):
+def _recover_spotify_after_eof() -> None:
+    """Fix token cache so Spotipy does not fall through to interactive OAuth (EOFError in Docker)."""
+    try:
+        repair_token_scope_if_missing()
+        from spotify_client import load_token_simple, refresh_token_simple
+
+        t = load_token_simple()
+        if t:
+            refresh_token_simple(t)
+    except Exception as e:
+        logger.debug(f"Spotify EOF recovery helper failed: {e}")
+    _reset_spotify_client()
+
+
+def _retry_spotify_api(operation, max_retries: int = 3, base_delay: float = 1.0):
     """
     Retry Spotify API call with exponential backoff.
-    
+
     Args:
-        func: Callable that makes the API call
+        operation: Callable taking the Spotify client: ``lambda c: c.devices()``.
+            A fresh client is fetched each attempt so EOF recovery can rebuild auth state.
         max_retries: Maximum number of retry attempts
         base_delay: Base delay in seconds for exponential backoff
-    
+
     Returns:
-        Result of func() if successful
-    
+        Result of operation(client), or None if no Spotify client is available.
+
     Raises:
         Exception: If all retries fail
     """
     last_exception = None
-    
+
     for attempt in range(max_retries):
         try:
-            return func()
+            client = get_spotify_client()
+            if client is None:
+                return None
+            return operation(client)
         except EOFError as e:
-            # Don't retry EOFError - it's an auth issue
+            # Spotipy tried interactive OAuth (stdin) — usually missing scope in token.json
+            if attempt == 0:
+                logger.warning(
+                    "Spotify EOFError (interactive auth blocked); repairing token cache and retrying once: %s",
+                    e,
+                )
+                _recover_spotify_after_eof()
+                continue
             logger.error(f"EOFError in Spotify API call (attempt {attempt + 1}): {e}")
             raise
         except spotipy.SpotifyException as e:
@@ -388,6 +414,17 @@ def get_spotify_client():
             # Check again after acquiring lock (another thread might have created it)
             if spotify is None:
                 try:
+                    # Missing scope in token.json makes validate_token None → interactive OAuth → EOFError
+                    repair_token_scope_if_missing()
+                    try:
+                        from spotify_client import load_token_simple, refresh_token_simple
+
+                        _tok = load_token_simple()
+                        if _tok:
+                            refresh_token_simple(_tok)
+                    except Exception:
+                        pass
+
                     # Check if token file exists and is valid JSON
                     # Trust spotipy's auth_manager to handle refresh automatically
                     if not _check_token_exists():
@@ -436,7 +473,7 @@ def _try_spotify_token_refresh() -> bool:
     """
     Attempt to refresh the Spotify token manually. Called before reset on 401.
     Returns True if refresh succeeded (caller should NOT reset), False otherwise.
-    On invalid_grant, deletes token file so UI prompts re-auth.
+    On invalid_grant, keep token file and require explicit user disconnect/re-auth.
     """
     try:
         from spotify_client import load_token_simple, save_token_simple
@@ -451,24 +488,19 @@ def _try_spotify_token_refresh() -> bool:
         if new_token:
             if "refresh_token" not in new_token:
                 new_token["refresh_token"] = refresh_token
+            if not new_token.get("scope") or not str(new_token.get("scope", "")).strip():
+                if token_info and token_info.get("scope"):
+                    new_token["scope"] = token_info["scope"]
             save_token_simple(new_token)
             logger.info("Spotify token refreshed successfully after 401 (avoiding reset)")
             return True
     except Exception as e:
         err_str = str(e).lower()
         if "invalid_grant" in err_str:
-            from alarm_playback.token_storage import token_file_lock
-
-            with token_file_lock:
-                try:
-                    if TOKEN_FILE.exists():
-                        TOKEN_FILE.unlink()
-                        logger.warning(
-                            "Removed token file after invalid_grant (user revoked or token expired). "
-                            "Re-authenticate via Connect Spotify."
-                        )
-                except OSError:
-                    pass
+            logger.warning(
+                "Spotify refresh failed with invalid_grant; keeping token file intact. "
+                "Use /api/disconnect (or UI Disconnect) to explicitly clear credentials and reconnect."
+            )
         logger.debug(f"Manual token refresh failed (will reset): {e}")
     return False
 
@@ -666,8 +698,8 @@ def run_health_check() -> Dict[str, Any]:
                 
                 # Test API accessibility
                 try:
-                    devices_response = _retry_spotify_api(lambda: sp.devices(), max_retries=2)
-                    spotify_devices = devices_response.get('devices', [])
+                    devices_response = _retry_spotify_api(lambda c: c.devices(), max_retries=2)
+                    spotify_devices = (devices_response or {}).get('devices', [])
                     results["spotify_connection"]["api_accessible"] = True
                     logger.info(f"Spotify API accessible, found {len(spotify_devices)} devices")
                 except Exception as e:
@@ -683,8 +715,8 @@ def run_health_check() -> Dict[str, Any]:
                                 _reset_spotify_client()
                                 sp = get_spotify_client()
                                 if sp:
-                                    devices_response = _retry_spotify_api(lambda: sp.devices(), max_retries=2)
-                                    spotify_devices = devices_response.get('devices', [])
+                                    devices_response = _retry_spotify_api(lambda c: c.devices(), max_retries=2)
+                                    spotify_devices = (devices_response or {}).get('devices', [])
                                     results["spotify_connection"]["api_accessible"] = True
                                     results["spotify_connection"]["status"] = "connected"
                                     results["spotify_connection"]["error"] = None
@@ -713,8 +745,8 @@ def run_health_check() -> Dict[str, Any]:
             try:
                 sp = get_spotify_client()
                 if sp:
-                    devices_response = _retry_spotify_api(lambda: sp.devices(), max_retries=2)
-                    spotify_devices = devices_response.get('devices', [])
+                    devices_response = _retry_spotify_api(lambda c: c.devices(), max_retries=2)
+                    spotify_devices = (devices_response or {}).get('devices', [])
             except Exception:
                 pass  # Already handled above
         
@@ -2003,7 +2035,7 @@ def stop_alarm_playback(alarm_id: str):
     sp = get_spotify_client()
     if sp:
         try:
-            _retry_spotify_api(lambda: sp.pause_playback(), max_retries=2)
+            _retry_spotify_api(lambda c: c.pause_playback(), max_retries=2)
             logger.info(f"Successfully paused Spotify playback for alarm {alarm_id}")
         except spotipy.SpotifyException as e:
             if e.http_status == 404 or "NO_ACTIVE_DEVICE" in str(e):
@@ -2039,8 +2071,10 @@ def background_device_registration():
             sp = get_spotify_client()
             if sp and alarm_config.targets:
                 try:
-                    devices = _retry_spotify_api(lambda: sp.devices(), max_retries=2)
-                    spotify_device_names = {d['name'].upper() for d in devices.get('devices', [])}
+                    devices = _retry_spotify_api(lambda c: c.devices(), max_retries=2) or {}
+                    spotify_device_names = {
+                        d['name'].upper() for d in devices.get('devices', [])
+                    }
                 except (EOFError, spotipy.SpotifyException) as e:
                     if isinstance(e, spotipy.SpotifyException) and e.http_status == 401:
                         logger.warning("401 Unauthorized checking Spotify devices - token may be expired")
@@ -2097,7 +2131,7 @@ def background_spotify_token_refresh():
             sp = get_spotify_client()
             if sp:
                 try:
-                    _retry_spotify_api(lambda: sp.current_user(), max_retries=2)
+                    _retry_spotify_api(lambda c: c.current_user(), max_retries=2)
                 except (EOFError, spotipy.SpotifyException) as e:
                     if isinstance(e, spotipy.SpotifyException) and e.http_status == 401:
                         _reset_spotify_client_on_401()
@@ -2254,7 +2288,9 @@ def background_cache_refresh():
                 sp = get_spotify_client()
                 if sp:
                     try:
-                        spotify_devices = _retry_spotify_api(lambda: sp.devices(), max_retries=2)
+                        spotify_devices = _retry_spotify_api(
+                            lambda c: c.devices(), max_retries=2
+                        ) or {}
                         for dev in spotify_devices.get('devices', []):
                             dev_name = dev.get('name', 'Unknown')
                             if dev_name not in device_names_seen:
@@ -2355,9 +2391,9 @@ async def home(request: Request):
                 try:
                     # Use retry mechanism for API call
                     playlists_response = _retry_spotify_api(
-                        lambda: sp.current_user_playlists(limit=50)
+                        lambda c: c.current_user_playlists(limit=50)
                     )
-                    playlists = playlists_response.get('items', [])
+                    playlists = (playlists_response or {}).get('items', [])
                     playlist_cache = playlists
                     playlist_cache_timestamp = time.time()
                 except EOFError as e:
@@ -2439,8 +2475,8 @@ async def home(request: Request):
                 # Get Spotify devices (not already found via mDNS)
                 if sp:
                     try:
-                        devices_response = _retry_spotify_api(lambda: sp.devices(), max_retries=2)
-                        for dev in devices_response.get('devices', []):
+                        devices_response = _retry_spotify_api(lambda c: c.devices(), max_retries=2)
+                        for dev in (devices_response or {}).get('devices', []):
                             dev_name = dev.get('name', 'Unknown')
                             if dev_name.upper() not in mdn_device_names:
                                 all_devices.append({
@@ -2508,9 +2544,9 @@ async def get_playlists():
         try:
             # Use retry mechanism for API call
             playlists_response = _retry_spotify_api(
-                lambda: sp.current_user_playlists(limit=50)
+                lambda c: c.current_user_playlists(limit=50)
             )
-            return {"playlists": playlists_response.get('items', [])}
+            return {"playlists": (playlists_response or {}).get('items', [])}
         except EOFError as e:
             logger.error(f"EOFError getting playlists (interactive auth attempted during API call): {e}")
             _reset_spotify_client()
@@ -2550,7 +2586,7 @@ async def get_spotify_devices():
             raise HTTPException(status_code=401, detail="Not authenticated with Spotify. Please connect your Spotify account.")
         
         # Use retry mechanism for API call
-        devices = _retry_spotify_api(lambda: sp.devices())
+        devices = _retry_spotify_api(lambda c: c.devices()) or {}
         return {"devices": devices.get('devices', [])}
     except EOFError as e:
         logger.error(f"EOFError getting Spotify devices: {e}")
@@ -2692,7 +2728,9 @@ async def get_devices():
             sp = get_spotify_client()
             if sp:
                 try:
-                    spotify_devices = _retry_spotify_api(lambda: sp.devices(), max_retries=2)
+                    spotify_devices = _retry_spotify_api(
+                        lambda c: c.devices(), max_retries=2
+                    ) or {}
                     for dev in spotify_devices.get('devices', []):
                         dev_name = dev.get('name', 'Unknown')
                         # Only add if not already in list from config or mDNS
@@ -3407,7 +3445,7 @@ async def stop_current_playback():
         
         # Check if anything is playing
         try:
-            current = _retry_spotify_api(lambda: sp.current_playback())
+            current = _retry_spotify_api(lambda c: c.current_playback())
             if not current or not current.get('is_playing'):
                 return {"status": "info", "message": "Nothing is playing"}
         except spotipy.SpotifyException as e:
@@ -3419,7 +3457,7 @@ async def stop_current_playback():
         
         # Stop playback
         try:
-            _retry_spotify_api(lambda: sp.pause_playback())
+            _retry_spotify_api(lambda c: c.pause_playback())
             _stop_airplay_bridge()
             logger.info("Stopped current playback")
             return {"status": "success", "message": "Playback stopped"}
