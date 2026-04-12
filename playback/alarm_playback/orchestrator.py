@@ -77,6 +77,10 @@ class AlarmPlaybackEngine:
             self.circuit_breakers[key] = CircuitBreakerState(target_name)
         self.circuit_breakers[key].record_success()
         logger.info(f"Recorded success for device {target_name}")
+
+    def _playback_confirm_deadline_s(self) -> float:
+        """Seconds to wait for is_playing after start_playback; Connect is often slower than 2s."""
+        return max(float(self.cfg.timings.failover_fire_after_s), 8.0)
     
     def _needs_adduser(self, target: DeviceProfile) -> bool:
         """Always attempt addUser for all devices (generic approach)"""
@@ -256,8 +260,11 @@ class AlarmPlaybackEngine:
                         logger.warning(f"Play phase took {metrics.play_ms}ms (expected <1000ms) - network may be slow")
                     
                     # Confirm playback started (like other paths do)
-                    logger.info(f"Playback started, confirming within {self.cfg.timings.failover_fire_after_s}s...")
-                    confirmation_deadline = time.time() + self.cfg.timings.failover_fire_after_s
+                    confirm_s = self._playback_confirm_deadline_s()
+                    logger.info(
+                        f"Playback started, confirming is_playing within {confirm_s:.1f}s..."
+                    )
+                    confirmation_deadline = time.time() + confirm_s
                     playback_confirmed = False
                     
                     while time.time() < confirmation_deadline:
@@ -272,7 +279,10 @@ class AlarmPlaybackEngine:
                             time.sleep(self.cfg.timings.confirmation_sleep_s)
                     
                     if not playback_confirmed:
-                        logger.warning(f"Playback not confirmed by T+{self.cfg.timings.failover_fire_after_s}s for {target_name} - but continuing as device may still be starting")
+                        logger.warning(
+                            f"Playback not confirmed by T+{confirm_s:.1f}s for {target_name} "
+                            "- but continuing as device may still be starting"
+                        )
                     
                     state = State.PLAYING
                     
@@ -354,13 +364,19 @@ class AlarmPlaybackEngine:
                             metrics.play_ms = int((time.time() - play_start) * 1000)
                             log_phase_end(logger, "play", target_name, metrics.play_ms, True)
                             
-                            # T+2s Failover trigger: confirm playback within 2 seconds
-                            logger.info(f"Playback started, confirming within {self.cfg.timings.failover_fire_after_s}s...")
-                            confirmation_deadline = time.time() + self.cfg.timings.failover_fire_after_s
+                            confirm_s = self._playback_confirm_deadline_s()
+                            logger.info(
+                                f"Playback started, confirming is_playing within {confirm_s:.1f}s..."
+                            )
+                            confirmation_deadline = time.time() + confirm_s
                             
                             while time.time() < confirmation_deadline:
                                 try:
-                                    if verify_device_ready(self.api, cloud_device.id, timeout_s=0.5):
+                                    if verify_device_ready(
+                                        self.api,
+                                        cloud_device.id,
+                                        timeout_s=self.cfg.timings.verify_device_ready_timeout_s,
+                                    ):
                                         logger.info(f"Playback confirmed for {target_name}")
                                         break
                                     time.sleep(0.2)
@@ -368,8 +384,9 @@ class AlarmPlaybackEngine:
                                     logger.warning(f"Confirmation check failed: {e}")
                                     time.sleep(0.2)
                             else:
-                                # Not confirmed by T+2s
-                                logger.error(f"Playback not confirmed by T+2s for {target_name}")
+                                logger.error(
+                                    f"Playback not confirmed within {confirm_s:.1f}s for {target_name}"
+                                )
                                 return self._failover(metrics, target_name, "play_not_confirmed_t2")
                             
                             state = State.PLAYING
@@ -568,8 +585,12 @@ class AlarmPlaybackEngine:
                         metrics.play_ms = int((time.time() - play_start) * 1000)
                         log_phase_end(logger, "play", target_name, metrics.play_ms, True)
                         
-                        # Confirm playback
-                        confirmation_deadline = time.time() + self.cfg.timings.failover_fire_after_s
+                        # Confirm playback (is_playing can lag after start on Connect)
+                        confirm_s = self._playback_confirm_deadline_s()
+                        logger.info(
+                            f"Playback started, confirming is_playing within {confirm_s:.1f}s..."
+                        )
+                        confirmation_deadline = time.time() + confirm_s
                         while time.time() < confirmation_deadline:
                             try:
                                 if verify_device_ready(self.api, cloud_device.id, timeout_s=self.cfg.timings.verify_device_ready_timeout_s):
@@ -580,7 +601,9 @@ class AlarmPlaybackEngine:
                                 logger.warning(f"Confirmation check failed: {e}")
                                 time.sleep(self.cfg.timings.confirmation_sleep_s)
                         else:
-                            logger.error(f"Playback not confirmed by T+2s for {target_name}")
+                            logger.error(
+                                f"Playback not confirmed within {confirm_s:.1f}s for {target_name}"
+                            )
                             return self._failover(metrics, target_name, "play_not_confirmed_t2")
                         
                         state = State.PLAYING
@@ -744,9 +767,11 @@ class AlarmPlaybackEngine:
             metrics.play_ms = int((time.time() - play_start) * 1000)
             log_phase_end(logger, "play", target_name, metrics.play_ms, True)
             
-            # T+2s Failover trigger: confirm playback within 2 seconds
-            logger.info(f"Playback started, confirming within {self.cfg.timings.failover_fire_after_s}s...")
-            confirmation_deadline = time.time() + self.cfg.timings.failover_fire_after_s
+            confirm_s = self._playback_confirm_deadline_s()
+            logger.info(
+                f"Playback started, confirming is_playing within {confirm_s:.1f}s..."
+            )
+            confirmation_deadline = time.time() + confirm_s
             
             while time.time() < confirmation_deadline:
                 try:
@@ -758,8 +783,9 @@ class AlarmPlaybackEngine:
                     logger.warning(f"Confirmation check failed: {e}")
                     time.sleep(self.cfg.timings.confirmation_sleep_s)
             else:
-                # Not confirmed by T+2s
-                logger.error(f"Playback not confirmed by T+2s for {target_name}")
+                logger.error(
+                    f"Playback not confirmed within {confirm_s:.1f}s for {target_name}"
+                )
                 return self._failover(metrics, target_name, "play_not_confirmed_t2")
             
             state = State.PLAYING

@@ -107,15 +107,8 @@ def prepare_device_for_playback(api: 'SpotifyApiWrapper', device: 'CloudDevice',
 
 def verify_device_ready(api: 'SpotifyApiWrapper', device_id: str, timeout_s: float = 5.0) -> bool:
     """
-    Verify that device is ready for playback by checking current playback state.
-    
-    Args:
-        api: Spotify API wrapper instance
-        device_id: Target device ID
-        timeout_s: Maximum time to wait for device to be ready
-        
-    Returns:
-        True if device is ready, False otherwise
+    Verify playback is active on the given device (device id matches and is_playing is true).
+    Matching device id alone is not enough — Spotify can report the active device while still paused.
     """
     logger.info(f"Verifying device {device_id} is ready for playback")
     
@@ -125,8 +118,13 @@ def verify_device_ready(api: 'SpotifyApiWrapper', device_id: str, timeout_s: flo
         try:
             playback_info = api.get_current_playback()
             
-            if playback_info and playback_info.get('device', {}).get('id') == device_id:
-                logger.info(f"Device {device_id} is ready and active")
+            dev = playback_info.get("device") or {} if playback_info else {}
+            if (
+                playback_info
+                and dev.get("id") == device_id
+                and playback_info.get("is_playing")
+            ):
+                logger.info(f"Device {device_id} is active and playing")
                 return True
             
             time.sleep(0.5)

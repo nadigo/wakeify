@@ -26,8 +26,8 @@ def _normalize_token_for_save(token_info: Dict[str, Any]) -> Dict[str, Any]:
     out = dict(token_info)
     if not out.get("expires_at") and out.get("expires_in") is not None:
         out["expires_at"] = time.time() + int(out["expires_in"])
-    if not out.get("scope") or not str(out.get("scope", "")).strip():
-        out["scope"] = SPOTIFY_OAUTH_SCOPE
+    # Keep a canonical scope string in cache so all app components validate consistently.
+    out["scope"] = SPOTIFY_OAUTH_SCOPE
     return out
 
 
@@ -51,7 +51,7 @@ class TokenManager:
                 client_id=self.auth_config.client_id,
                 client_secret=self.auth_config.client_secret,
                 redirect_uri=self.auth_config.redirect_uri,
-                scope="user-read-playback-state user-modify-playback-state",
+                scope=SPOTIFY_OAUTH_SCOPE,
                 cache_path=cache_path,
                 open_browser=False,
                 show_dialog=False,

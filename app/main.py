@@ -1486,6 +1486,13 @@ def run_alarm(alarm: Dict[str, Any]) -> None:
         
         if not playlist_uri:
             logger.error(f"No playlist URI found in alarm {alarm_id}")
+            last_playback_result = {
+                "alarm_id": alarm_id,
+                "success": False,
+                "message": "No playlist selected for this alarm",
+                "timestamp": time.time(),
+                "error": "missing_playlist_uri",
+            }
             return
         
         # Use comprehensive playback engine

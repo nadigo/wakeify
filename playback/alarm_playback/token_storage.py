@@ -29,8 +29,8 @@ token_file_lock = threading.Lock()
 
 def repair_token_scope_if_missing() -> bool:
     """
-    If token.json has no usable scope string, Spotipy treats the cache as invalid and
-    tries stdin OAuth (blocked in containers → EOFError). Inject the app scope.
+    Ensure token.json has canonical scope. Spotipy treats missing/inconsistent scope
+    as invalid cache and can fall through to stdin OAuth (blocked in containers → EOFError).
     """
     if not os.path.isfile(TOKEN_FILE_PATH):
         return False
@@ -41,7 +41,7 @@ def repair_token_scope_if_missing() -> bool:
             if not isinstance(data, dict):
                 return False
             scope_val = data.get("scope")
-            if scope_val is not None and str(scope_val).strip():
+            if scope_val is not None and str(scope_val).strip() == SPOTIFY_OAUTH_SCOPE:
                 return False
             data["scope"] = SPOTIFY_OAUTH_SCOPE
             tmp_path = TOKEN_FILE_PATH + ".tmp"
@@ -53,7 +53,8 @@ def repair_token_scope_if_missing() -> bool:
             except OSError:
                 pass
             logger.warning(
-                "Repaired token.json: added missing OAuth scope (avoids Spotipy interactive auth / EOFError)"
+                "Repaired token.json scope to canonical OAuth scope "
+                "(avoids Spotipy cache rejection / EOFError fallthrough)"
             )
             return True
         except Exception as exc:

@@ -31,8 +31,8 @@ def _normalize_token_for_save(token: Dict[str, Any]) -> Dict[str, Any]:
     token = dict(token)
     if not token.get("expires_at") and token.get("expires_in") is not None:
         token["expires_at"] = time.time() + int(token["expires_in"])
-    if not token.get("scope") or not str(token.get("scope", "")).strip():
-        token["scope"] = SPOTIFY_OAUTH_SCOPE
+    # Keep a canonical scope string in cache so all app components validate consistently.
+    token["scope"] = SPOTIFY_OAUTH_SCOPE
     return token
 
 
