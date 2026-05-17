@@ -47,6 +47,10 @@ class CloudDevice:
     is_private_session: bool = False
     is_restricted: bool = False
     
+    def is_controllable_via_web_api(self) -> bool:
+        """Spotify does not accept Web API commands on restricted devices."""
+        return not self.is_restricted
+
     @classmethod
     def from_spotify_dict(cls, device_dict: Dict[str, Any]) -> "CloudDevice":
         """Create CloudDevice from Spotify API response"""

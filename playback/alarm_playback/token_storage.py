@@ -15,11 +15,11 @@ logger = logging.getLogger(__name__)
 BASE_DIR = os.getenv("BASE_DIR", "/data/wakeify")
 TOKEN_FILE_PATH = os.path.join(BASE_DIR, "data", "token.json")
 
-# Must match SpotifyOAuth scope in app/main.py. Spotipy validate_token() returns None
+# Canonical OAuth scopes (see spotify_oauth / spotify_service). Spotipy validate_token() returns None
 # if "scope" is missing from the cache file, then falls through to interactive OAuth → EOFError in Docker.
 SPOTIFY_OAUTH_SCOPE = (
     "user-read-playback-state user-modify-playback-state "
-    "user-read-currently-playing playlist-read-private"
+    "user-read-currently-playing playlist-read-private playlist-read-collaborative"
 )
 
 # Process-wide lock for token file read/write (prevents races between background

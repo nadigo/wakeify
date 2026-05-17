@@ -11,7 +11,8 @@ from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from spotipy import Spotify, SpotifyException, SpotifyOAuth
+from spotipy import Spotify, SpotifyException
+from alarm_playback.spotify_oauth import get_spotify_oauth
 from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
 
 from alarm_playback.config import SpotifyAuth
@@ -43,19 +44,10 @@ class TokenManager:
         self._last_refresh_ts: float = 0.0
         self._refresh_margin_s = 300.0  # Refresh 5 min before expiry (access tokens ~1h)
 
-    def _create_oauth_manager(self) -> SpotifyOAuth:
-        """Create SpotifyOAuth manager."""
+    def _create_oauth_manager(self):
+        """Shared PKCE OAuth manager (same instance as web UI / spotify_service)."""
         if self._oauth is None:
-            cache_path = self._oauth_cache_path()
-            self._oauth = SpotifyOAuth(
-                client_id=self.auth_config.client_id,
-                client_secret=self.auth_config.client_secret,
-                redirect_uri=self.auth_config.redirect_uri,
-                scope=SPOTIFY_OAUTH_SCOPE,
-                cache_path=cache_path,
-                open_browser=False,
-                show_dialog=False,
-            )
+            self._oauth = get_spotify_oauth()
         return self._oauth
 
     def _oauth_cache_path(self) -> str:
@@ -343,13 +335,22 @@ class SpotifyApiWrapper:
         if cached_total is not None:
             return cached_total
 
-        try:
-            playlist_info = client.playlist(playlist_id, fields="tracks.total")
-        except Exception as exc:
-            logger.debug(f"Failed to fetch playlist metadata for {playlist_id}: {exc}")
+        playlist_info = None
+        for fields in ("items.total", "tracks.total"):
+            try:
+                playlist_info = client.playlist(playlist_id, fields=fields)
+                if playlist_info:
+                    break
+            except Exception as exc:
+                logger.debug(f"Failed playlist metadata {playlist_id} fields={fields}: {exc}")
+        if not playlist_info:
             return None
 
-        total_tracks = playlist_info.get("tracks", {}).get("total", 0) if playlist_info else 0
+        total_tracks = (
+            playlist_info.get("items", {}).get("total")
+            or playlist_info.get("tracks", {}).get("total")
+            or 0
+        )
         if isinstance(total_tracks, int) and total_tracks >= 0:
             self._set_cached_playlist_tracks(playlist_id, total_tracks)
             return total_tracks
@@ -398,9 +399,19 @@ class SpotifyApiWrapper:
                 device_names = [d.get("name", "unknown") for d in devices]
                 logger.debug(f"Spotify API returned {len(devices)} devices: {device_names}")
 
-            cloud_devices = [CloudDevice.from_spotify_dict(device_dict) for device_dict in devices]
+            cloud_devices = [
+                CloudDevice.from_spotify_dict(device_dict) for device_dict in devices
+            ]
+            restricted = [d.name for d in cloud_devices if d.is_restricted]
+            if restricted:
+                logger.debug(
+                    "Skipping %d restricted device(s) for Web API control: %s",
+                    len(restricted),
+                    restricted,
+                )
+            cloud_devices = [d for d in cloud_devices if d.is_controllable_via_web_api()]
 
-            logger.debug(f"Retrieved {len(cloud_devices)} devices from Spotify API")
+            logger.debug(f"Retrieved {len(cloud_devices)} controllable devices from Spotify API")
             self._device_cache = (cloud_devices, time.time())
             return cloud_devices
 
@@ -416,17 +427,32 @@ class SpotifyApiWrapper:
             logger.error(f"Unexpected error getting devices: {e}")
             raise
 
+    @staticmethod
     @retry(
         stop=stop_after_attempt(3),
         wait=wait_exponential(multiplier=1, min=1, max=10),
         retry=retry_if_exception_type((SpotifyException,)),
     )
+    def _fetch_all_current_user_playlists(client: Spotify, page_limit: int = 50) -> List[Dict[str, Any]]:
+        """Paginate through GET /me/playlists."""
+        items: List[Dict[str, Any]] = []
+        offset = 0
+        while True:
+            page = client.current_user_playlists(limit=page_limit, offset=offset)
+            if not page:
+                break
+            batch = page.get("items") or []
+            items.extend(batch)
+            if not page.get("next") or len(batch) < page_limit:
+                break
+            offset += page_limit
+        return items
+
     def get_playlists(self) -> List[Dict[str, Any]]:
-        """Get user's playlists."""
+        """Get all of the user's playlists (paginated)."""
         try:
             client = self._get_client()
-            playlists = client.current_user_playlists(limit=50)
-            return playlists["items"] if playlists else []
+            return SpotifyApiWrapper._fetch_all_current_user_playlists(client)
 
         except SpotifyException as e:
             if e.http_status == 401:
@@ -545,6 +571,12 @@ class SpotifyApiWrapper:
                 logger.warning("Access token expired, refreshing...")
                 self.token_manager.refresh_token_if_needed()
                 self._reset_client(invalidate_cache=True)
+                raise
+            elif e.http_status == 403:
+                logger.error(
+                    "Spotify returned 403 for playback — Premium may be required or device "
+                    "does not allow remote control."
+                )
                 raise
             elif e.http_status == 404:
                 logger.warning(f"Device {device_id} not found (404), retrying after {retry_404_delay_s}s...")

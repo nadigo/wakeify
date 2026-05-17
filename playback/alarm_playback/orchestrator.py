@@ -2,12 +2,11 @@
 Orchestrator for alarm playback timeline and state machine
 """
 
-import logging
 import time
 from typing import Dict, Optional, List
 
 from .config import AlarmPlaybackConfig, DeviceProfile
-from .models import State, PhaseMetrics, CloudDevice, CircuitBreakerState
+from .models import PhaseMetrics, CloudDevice, CircuitBreakerState
 from .discovery import mdns_discover_connect
 from .zeroconf_client import get_info, add_user
 from .spotify_api import SpotifyApiWrapper, TokenManager
@@ -97,7 +96,14 @@ class AlarmPlaybackEngine:
         """
         if not devices or not target_name:
             return None
-        
+
+        devices = [d for d in devices if d.is_controllable_via_web_api()]
+        if not devices:
+            logger.warning(
+                "No controllable Spotify devices (all reported is_restricted=true)"
+            )
+            return None
+
         # Get the device profile to access stored name mappings
         try:
             target_profile = self._get_target_profile(target_name)
@@ -136,11 +142,11 @@ class AlarmPlaybackEngine:
         # If addUser succeeded but device still doesn't appear, provide helpful message
         if device_names and len(device_names) > 0:
             logger.warning(f"Device '{target_name}' was authenticated via addUser but doesn't appear in Spotify.")
-            logger.warning(f"This usually means the device needs manual authentication first:")
-            logger.warning(f"  1. Open Spotify app on your phone/computer")
+            logger.warning("This usually means the device needs manual authentication first:")
+            logger.warning("  1. Open Spotify app on your phone/computer")
             logger.warning(f"  2. Look for '{target_name}' in available devices")
-            logger.warning(f"  3. Select it and play a song to authenticate")
-            logger.warning(f"  4. Then alarms will work!")
+            logger.warning("  3. Select it and play a song to authenticate")
+            logger.warning("  4. Then alarms will work!")
         
         return None
     
@@ -200,7 +206,6 @@ class AlarmPlaybackEngine:
         logger.info(f"Starting alarm playback for device: {target_name}")
         
         metrics = PhaseMetrics()
-        state = State.UNKNOWN
         
         total_start_time = time.time()
         
@@ -227,7 +232,6 @@ class AlarmPlaybackEngine:
                     
                     metrics.discovered_ms = int((time.time() - webapi_start) * 1000)
                     log_phase_end(logger, "webapi_check", target_name, metrics.discovered_ms, True)
-                    state = State.CLOUD_VISIBLE
                     
                     # Skip debounce - device is already active via Web API, no need to wait
                     
@@ -241,7 +245,6 @@ class AlarmPlaybackEngine:
                     
                     log_phase_start(logger, "stage", target_name)
                     stage_device(self.api, cloud_device.id, volume)
-                    state = State.STAGED
                     log_phase_end(logger, "stage", target_name, None, True)
                     
                     # Start playback
@@ -284,7 +287,6 @@ class AlarmPlaybackEngine:
                             "- but continuing as device may still be starting"
                         )
                     
-                    state = State.PLAYING
                     
                     # Success via Web API
                     metrics.branch = "webapi_direct"
@@ -342,7 +344,6 @@ class AlarmPlaybackEngine:
                             if cloud_device.name not in target.spotify_device_names:
                                 target.spotify_device_names.append(cloud_device.name)
                                 logger.info(f"✓ LEARNED: Stored Spotify device name '{cloud_device.name}' for device '{target_name}'")
-                            state = State.CLOUD_VISIBLE
                             # Skip to staging and playback (Phase 7 and 8)
                             # Debounce after device is seen
                             time.sleep(self.cfg.timings.debounce_after_seen_s)
@@ -350,7 +351,6 @@ class AlarmPlaybackEngine:
                             # Stage device (transfer + volume)
                             log_phase_start(logger, "stage", target_name)
                             stage_device(self.api, cloud_device.id, target.volume_preset)
-                            state = State.STAGED
                             log_phase_end(logger, "stage", target_name, None, True)
                             
                             # Start playback
@@ -389,7 +389,6 @@ class AlarmPlaybackEngine:
                                 )
                                 return self._failover(metrics, target_name, "play_not_confirmed_t2")
                             
-                            state = State.PLAYING
                             metrics.branch = "primary_ip_wakeup"
                             metrics.cloud_visible_ms = int((time.time() - total_start_time) * 1000)
                             
@@ -432,18 +431,15 @@ class AlarmPlaybackEngine:
                         logger.info(f"Using discovered device profile as Spotify Connect device: {target_name} at {discovery_result.ip}:{discovery_result.port} (cpath: {discovery_result.cpath})")
                     else:
                         log_device_state_change(logger, target_name, "UNKNOWN", "DEEP_SLEEP_SUSPECTED")
-                        state = State.DEEP_SLEEP_SUSPECTED
                         return self._failover(metrics, target_name, "no_mdns")
                 except ValueError:
                     # Device not in registry, cannot proceed
                     log_device_state_change(logger, target_name, "UNKNOWN", "DEEP_SLEEP_SUSPECTED")
-                    state = State.DEEP_SLEEP_SUSPECTED
                     return self._failover(metrics, target_name, "no_mdns")
             
             log_phase_end(logger, "discovery", target_name, metrics.discovered_ms, 
                          discovery_result.is_complete)
             
-            state = State.DISCOVERED
             
             # Phase 4: T-30s Activate - getInfo check
             log_phase_start(logger, "getinfo", target_name)
@@ -524,7 +520,6 @@ class AlarmPlaybackEngine:
                 # Don't failover - try to proceed anyway
             else:
                 logger.info(f"addUser succeeded for {target_name}, device should now be activated")
-                state = State.LOGGED_IN
                 # Refresh token to ensure we have a fresh token for device polling
                 try:
                     self.api.token_manager.refresh_token_if_needed()
@@ -568,13 +563,11 @@ class AlarmPlaybackEngine:
                             logger.info(f"✓ LEARNED: Stored Spotify device name '{cloud_device.name}' for device '{target_name}'")
                         # Continue to staging and playback
                         metrics.cloud_visible_ms = int((time.time() - total_start_time) * 1000)
-                        state = State.CLOUD_VISIBLE
                         # Skip directly to staging
                         time.sleep(self.cfg.timings.debounce_after_seen_s)
                         
                         log_phase_start(logger, "stage", target_name)
                         stage_device(self.api, cloud_device.id, target.volume_preset)
-                        state = State.STAGED
                         log_phase_end(logger, "stage", target_name, None, True)
                         
                         log_phase_start(logger, "play", target_name)
@@ -606,7 +599,6 @@ class AlarmPlaybackEngine:
                             )
                             return self._failover(metrics, target_name, "play_not_confirmed_t2")
                         
-                        state = State.PLAYING
                         metrics.branch = "primary_adduser_immediate"
                         self._record_success(target_name)
                         logger.info(f"Successfully completed alarm playback for {target_name} via addUser immediate")
@@ -616,14 +608,6 @@ class AlarmPlaybackEngine:
                         logger.info(f"Device not yet visible after initial wait (available: {device_names}), continuing to poll...")
                 except Exception as e:
                     logger.debug(f"Quick check after addUser failed (non-fatal): {e}")
-            
-            # If we get here, either getInfo succeeded or addUser succeeded
-            if local_ok:
-                state = State.LOCAL_AWAKE
-            elif auth_ok:
-                state = State.LOGGED_IN
-            else:
-                state = State.DISCOVERED
             
             # Phase 6: Poll /devices until deadline
             log_phase_start(logger, "cloud_poll", target_name)
@@ -679,12 +663,12 @@ class AlarmPlaybackEngine:
                                 user_info = client.current_user()
                                 user_id = user_info.get('id', 'unknown')
                                 logger.warning(f"Spotify API returned empty device list - Token validated for user: {user_id}")
-                                logger.warning(f"  This account has no active devices visible via Spotify API")
-                                logger.warning(f"  Device may need manual authentication first via Spotify app")
+                                logger.warning("  This account has no active devices visible via Spotify API")
+                                logger.warning("  Device may need manual authentication first via Spotify app")
                                 logger.warning(f"  Solution: Open Spotify app, select '{target_name}', play a song to authenticate")
                             except Exception as e:
                                 logger.error(f"Token validation failed: {e}")
-                                logger.error(f"  This may indicate the token is invalid or expired")
+                                logger.error("  This may indicate the token is invalid or expired")
                         
                         if attempt_count % 5 == 0:  # Log every 5th empty result to reduce spam
                             remaining_time = deadline - time.time()
@@ -712,8 +696,8 @@ class AlarmPlaybackEngine:
                         if cloud_device.name not in target.spotify_device_names:
                             target.spotify_device_names.append(cloud_device.name)
                             logger.info(f"✓ LEARNED: Stored Spotify device name '{cloud_device.name}' for device profile '{target.name}'")
-                            logger.info(f"  This name will now be used for exact matching on future alarm runs")
-                            logger.info(f"  Device profile will be saved automatically after alarm completes")
+                            logger.info("  This name will now be used for exact matching on future alarm runs")
+                            logger.info("  Device profile will be saved automatically after alarm completes")
                         break
                     
                     # Fast polling for first period, then slower
@@ -735,7 +719,7 @@ class AlarmPlaybackEngine:
                     logger.error(f"Final device list: {final_device_names}")
                     logger.error(f"Matching names tried: {target.get_all_matching_names()}")
                     if auth_ok:
-                        logger.error(f"Note: addUser succeeded but device still didn't appear - device may need manual authentication first")
+                        logger.error("Note: addUser succeeded but device still didn't appear - device may need manual authentication first")
                         logger.error(f"Try: Open Spotify app, select '{target_name}', play a song to authenticate")
                 except Exception as e:
                     logger.error(f"Failed to get final device list for diagnostics: {e}")
@@ -744,16 +728,13 @@ class AlarmPlaybackEngine:
             
             cloud_poll_duration = int((time.time() - cloud_poll_start) * 1000)
             log_phase_end(logger, "cloud_poll", target_name, cloud_poll_duration, True)
-            
-            state = State.CLOUD_VISIBLE
-            
+
             # Debounce after device is seen
             time.sleep(self.cfg.timings.debounce_after_seen_s)
             
             # Phase 7: Stage device (transfer + volume)
             log_phase_start(logger, "stage", target_name)
             stage_device(self.api, cloud_device.id, target.volume_preset)
-            state = State.STAGED
             log_phase_end(logger, "stage", target_name, None, True)
             
             # Phase 8: T-0 Fire - start playback
@@ -787,8 +768,7 @@ class AlarmPlaybackEngine:
                     f"Playback not confirmed within {confirm_s:.1f}s for {target_name}"
                 )
                 return self._failover(metrics, target_name, "play_not_confirmed_t2")
-            
-            state = State.PLAYING
+
             metrics.branch = "primary"
             
             # Record success for circuit breaker

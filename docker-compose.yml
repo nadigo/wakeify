@@ -15,6 +15,8 @@ services:
       - SPOTIFY_CLIENT_ID=${SPOTIFY_CLIENT_ID}
       - SPOTIFY_CLIENT_SECRET=${SPOTIFY_CLIENT_SECRET}
       - SPOTIFY_REDIRECT_URI=${SPOTIFY_REDIRECT_URI}
+      - CONTAINER_IP=${CONTAINER_IP:-192.168.1.11}
+      - GATEWAY_IP=${GATEWAY_IP:-192.168.1.1}
       
       # Alarm Configuration
       - DEFAULT_SPEAKER=${DEFAULT_SPEAKER:-}
@@ -119,16 +121,15 @@ services:
       - ${BASE_DIR:-/data/wakeify}/.env:${BASE_DIR:-/data/wakeify}/.env
     working_dir: ${BASE_DIR:-/data/wakeify}
     
-    # Install system dependencies and start Wakeify
-    # This command sets up SSL certificates, installs dependencies, and starts the app
-    command: ["/bin/bash", "-c", "apt-get update && apt-get install -y --no-install-recommends curl wget iputils-ping net-tools avahi-utils tzdata libnss3-tools ffmpeg && rm -rf /var/lib/apt/lists/* && ln -sf /usr/share/zoneinfo/${TZ:-America/New_York} /etc/localtime && echo '${TZ:-America/New_York}' > /etc/timezone && (curl -L https://github.com/FiloSottile/mkcert/releases/latest/download/mkcert-v1.4.4-linux-amd64 -o mkcert && chmod +x mkcert && mv mkcert /usr/local/bin/ || true) && mkcert -install && mkdir -p ${BASE_DIR:-/data/wakeify}/ssl && cd ${BASE_DIR:-/data/wakeify}/ssl && (mkcert srv.local ${CONTAINER_IP:-192.168.1.11} 2>/dev/null || echo 'Certificate already exists') && (if [ ! -f srv.local.pem ]; then mv srv.local+1.pem srv.local.pem; mv srv.local+1-key.pem srv.local-key.pem 2>/dev/null || true; fi) && cp -f srv.local.pem ${CONTAINER_IP:-192.168.1.11}.pem 2>/dev/null || true && cp -f srv.local-key.pem ${CONTAINER_IP:-192.168.1.11}-key.pem 2>/dev/null || true && python3 -m pip install --no-cache-dir -r ${BASE_DIR:-/data/wakeify}/app/requirements.txt && python3 -m pip install --no-cache-dir ${BASE_DIR:-/data/wakeify}/playback && python3 -m pip uninstall -y alarm-playback && mkdir -p ${BASE_DIR:-/data/wakeify}/data ${BASE_DIR:-/data/wakeify}/logs && cd ${BASE_DIR:-/data/wakeify}/app && python3 main.py"]
+    # Fast restarts after first deploy (see app/docker-entrypoint.sh)
+    command: ["/bin/bash", "/data/wakeify/app/docker-entrypoint.sh"]
     
     healthcheck:
       test: ["CMD", "curl", "-k", "-f", "https://localhost:443/health"]
       interval: 30s
       timeout: 10s
       retries: 3
-      start_period: 40s
+      start_period: 180s
     
     networks:
       macvlan:

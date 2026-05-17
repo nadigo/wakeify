@@ -8,8 +8,7 @@ import json
 import time
 import logging
 from typing import List, Optional, Dict, Any
-from pathlib import Path
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass
 from dotenv import load_dotenv
 
 # Import playback module configuration
@@ -98,8 +97,8 @@ class AlarmSystemConfig:
         default_volume = int(os.environ.get("DEFAULT_VOLUME", "50"))
         default_shuffle = os.environ.get("DEFAULT_SHUFFLE", "true").lower() == "true"
         app_secret = os.environ.get("APP_SECRET", "dev-secret")
-        oauth_scopes = os.environ.get("OAUTH_SCOPES", 
-            "user-read-playback-state user-modify-playback-state playlist-read-private playlist-read-collaborative")
+        from alarm_playback.token_storage import SPOTIFY_OAUTH_SCOPE
+        oauth_scopes = os.environ.get("OAUTH_SCOPES", SPOTIFY_OAUTH_SCOPE)
         use_web_api = os.environ.get("USE_WEB_API", "true").lower() == "true"
         
         # New settings

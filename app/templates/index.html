@@ -748,7 +748,7 @@
                     To set up alarms, you need to connect your Spotify account.<br>
                     This allows the app to access your playlists and control playback.
                 </p>
-                <a href="{{ spotify_auth_url }}" style="display: inline-block; background: #1db954; color: white; padding: 16px 32px; border-radius: 12px; text-decoration: none; font-weight: 600; font-size: 16px;">
+                <a href="{{ spotify_auth_url or '/connect/spotify' }}" style="display: inline-block; background: #1db954; color: white; padding: 16px 32px; border-radius: 12px; text-decoration: none; font-weight: 600; font-size: 16px;">
                     Connect Spotify Account
                 </a>
                 <p style="color: #86868b; font-size: 12px; margin-top: 20px;">

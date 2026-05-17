@@ -9,7 +9,6 @@ import random
 import mimetypes
 from urllib.parse import quote
 import socket
-import uuid
 import xml.etree.ElementTree as ET
 import subprocess
 from datetime import datetime, timedelta
@@ -17,20 +16,29 @@ from typing import Dict, List, Any, Optional
 from pathlib import Path
 from contextlib import asynccontextmanager
 
+# Prefer local playback package over site-packages (must run before alarm_playback imports)
+import sys
+from pathlib import Path as _Path
+
+_LOCAL_PLAYBACK_DIR = str(_Path(__file__).resolve().parent.parent / "playback")
+if _LOCAL_PLAYBACK_DIR not in sys.path:
+    sys.path.insert(0, _LOCAL_PLAYBACK_DIR)
+
 from fastapi import FastAPI, Request, Form, HTTPException
 from fastapi.responses import HTMLResponse, RedirectResponse, FileResponse
 from fastapi.templating import Jinja2Templates
 from fastapi.staticfiles import StaticFiles
 import spotipy
-from spotipy.oauth2 import SpotifyOAuth
+from alarm_playback.spotify_oauth import get_spotify_oauth, validate_oauth_state, clear_oauth_pending
+from alarm_playback.spotify_service import (
+    get_spotify_client as _service_get_spotify_client,
+    get_api_wrapper,
+    playlists_for_web,
+    refresh_token_if_needed,
+    reset_spotify_all,
+    reset_spotify_runtime_clients,
+)
 import requests
-
-# Prefer local playback package over site-packages
-import sys
-from pathlib import Path as _Path
-_LOCAL_PLAYBACK_DIR = str(_Path(__file__).resolve().parent.parent / "playback")
-if _LOCAL_PLAYBACK_DIR not in sys.path:
-    sys.path.insert(0, _LOCAL_PLAYBACK_DIR)
 
 # Monkey-patch input() to prevent interactive OAuth prompts in non-interactive environments
 # This prevents spotipy from trying to read from stdin when it can't get a token
@@ -52,7 +60,7 @@ except Exception:
 # Import the comprehensive playback engine
 from alarm_playback import AlarmPlaybackEngine
 from alarm_playback.config import AlarmPlaybackConfig, DeviceProfile
-from alarm_playback.token_storage import SPOTIFY_OAUTH_SCOPE, repair_token_scope_if_missing
+from alarm_playback.token_storage import repair_token_scope_if_missing
 
 
 # Import APScheduler for better scheduling
@@ -145,6 +153,10 @@ app = FastAPI(title="Wakeify - Wake up and smell the coffee", lifespan=lifespan)
 
 # Configuration
 BASE_DIR = Path(os.getenv("BASE_DIR", "/data/wakeify"))
+# Portainer stacks often mount .env but omit stack-level variable substitution
+from dotenv import load_dotenv
+
+load_dotenv(BASE_DIR / ".env")
 # Determine app directory (where this script is located)
 APP_DIR = Path(__file__).parent
 TEMPLATES_DIR = APP_DIR / "templates"
@@ -175,19 +187,6 @@ SPOTIFY_REDIRECT_URI = os.getenv("SPOTIFY_REDIRECT_URI", "https://localhost/call
 DEFAULT_SPEAKER = os.getenv("DEFAULT_SPEAKER", "")
 DEFAULT_VOLUME = int(os.getenv("DEFAULT_VOLUME", "30"))
 DEFAULT_SHUFFLE = os.getenv("DEFAULT_SHUFFLE", "false").lower() == "true"
-
-# Initialize Spotify OAuth with PKCE
-# Let Spotipy manage the token file directly via cache_path
-# This ensures automatic token saving, loading, and refreshing
-sp_oauth = SpotifyOAuth(
-    client_id=SPOTIFY_CLIENT_ID,
-    client_secret=SPOTIFY_CLIENT_SECRET,
-    redirect_uri=SPOTIFY_REDIRECT_URI,
-    scope=SPOTIFY_OAUTH_SCOPE,
-    cache_path=str(TOKEN_FILE),  # Spotipy will manage this file automatically
-    open_browser=False,
-    show_dialog=False,  # Avoid forcing re-consent; token refresh works without it
-)
 
 # Global variables
 alarms: List[Dict[str, Any]] = []
@@ -322,11 +321,7 @@ def _recover_spotify_after_eof() -> None:
     """Fix token cache so Spotipy does not fall through to interactive OAuth (EOFError in Docker)."""
     try:
         repair_token_scope_if_missing()
-        from spotify_client import load_token_simple, refresh_token_simple
-
-        t = load_token_simple()
-        if t:
-            refresh_token_simple(t)
+        refresh_token_if_needed()
     except Exception as e:
         logger.debug(f"Spotify EOF recovery helper failed: {e}")
     _reset_spotify_client()
@@ -395,78 +390,27 @@ def _retry_spotify_api(operation, max_retries: int = 3, base_delay: float = 1.0)
     raise last_exception
 
 def get_spotify_client():
-    """
-    Get authenticated Spotify client (thread-safe).
-    
-    Trusts spotipy's auth_manager to handle token refresh automatically during API calls.
-    When using Spotify(auth_manager=SpotifyOAuth(cache_path=...)), spotipy automatically:
-    - Loads tokens from cache_path
-    - Refreshes tokens when expired (during API calls)
-    - Saves refreshed tokens back to cache_path
-    
-    We only need to check if a token file exists before creating the client.
-    """
+    """Authenticated Spotipy client (shared PKCE OAuth via spotify_service)."""
     global spotify
-    
-    # Use double-checked locking pattern for thread safety
+
     if spotify is None:
         with spotify_lock:
-            # Check again after acquiring lock (another thread might have created it)
             if spotify is None:
+                if not _check_token_exists():
+                    logger.warning(
+                        "No token file found or token file is invalid. Spotify authentication required."
+                    )
+                    return None
                 try:
-                    # Missing scope in token.json makes validate_token None → interactive OAuth → EOFError
                     repair_token_scope_if_missing()
-                    try:
-                        from spotify_client import load_token_simple, refresh_token_simple
-
-                        _tok = load_token_simple()
-                        if _tok:
-                            refresh_token_simple(_tok)
-                    except Exception:
-                        pass
-
-                    # Check if token file exists and is valid JSON
-                    # Trust spotipy's auth_manager to handle refresh automatically
-                    if not _check_token_exists():
-                        logger.warning("No token file found or token file is invalid. Spotify authentication required.")
-                        return None
-                    
-                    # Try to get cached token to verify it exists (but don't refresh manually)
-                    # This prevents spotipy from trying interactive OAuth if no token exists
-                    try:
-                        token_info = sp_oauth.get_cached_token()
-                        if not token_info:
-                            logger.warning("No valid token found in cache. Spotify authentication required.")
-                            return None
-                        
-                        # Token expiration is handled automatically by auth_manager during API calls
-                    except EOFError as e:
-                        logger.error(f"EOFError getting cached token (interactive auth attempted in non-interactive environment): {e}")
-                        return None
-                    
-                    # Create Spotify client with auth_manager - spotipy handles token refresh automatically
-                    # The monkey-patched input() function will prevent interactive OAuth prompts
-                    try:
-                        spotify = spotipy.Spotify(auth_manager=sp_oauth)
-                    except EOFError as e:
-                        logger.error(f"EOFError creating Spotify client (interactive auth attempted in non-interactive environment): {e}")
-                        return None
-                    
-                    # Set proper file permissions on token file if it exists
-                    if TOKEN_FILE.exists():
-                        try:
-                            os.chmod(TOKEN_FILE, 0o600)  # rw------- for security
-                        except Exception:
-                            pass
-                    
-                    
+                    refresh_token_if_needed()
+                    spotify = _service_get_spotify_client()
                 except EOFError as e:
-                    logger.error(f"EOFError getting Spotify client (interactive auth attempted in non-interactive environment): {e}")
+                    logger.error(f"EOFError getting Spotify client: {e}")
                     return None
                 except Exception as e:
                     logger.error(f"Error getting Spotify client: {e}")
                     return None
-    
     return spotify
 
 def _try_spotify_token_refresh() -> bool:
@@ -476,22 +420,7 @@ def _try_spotify_token_refresh() -> bool:
     On invalid_grant, keep token file and require explicit user disconnect/re-auth.
     """
     try:
-        from spotify_client import load_token_simple, save_token_simple
-
-        token_info = sp_oauth.get_cached_token()
-        if not token_info:
-            token_info = load_token_simple()
-        refresh_token = token_info.get("refresh_token") if token_info else None
-        if not refresh_token:
-            return False
-        new_token = sp_oauth.refresh_access_token(refresh_token)
-        if new_token:
-            if "refresh_token" not in new_token:
-                new_token["refresh_token"] = refresh_token
-            if not new_token.get("scope") or not str(new_token.get("scope", "")).strip():
-                if token_info and token_info.get("scope"):
-                    new_token["scope"] = token_info["scope"]
-            save_token_simple(new_token)
+        if refresh_token_if_needed():
             logger.info("Spotify token refreshed successfully after 401 (avoiding reset)")
             return True
     except Exception as e:
@@ -511,6 +440,7 @@ def _reset_spotify_client():
 
     with spotify_lock:
         spotify = None
+        reset_spotify_runtime_clients()
         _invalidate_spotify_caches()
 
 
@@ -521,13 +451,12 @@ def _reset_spotify_client_on_401():
     _reset_spotify_client()
 
 
-def get_spotify_auth_url():
-    """Generate Spotify OAuth authorization URL."""
-    try:
-        return sp_oauth.get_authorize_url()
-    except Exception as e:
-        logger.error(f"Error generating Spotify auth URL: {e}")
-        return None
+SPOTIFY_CONNECT_PATH = "/connect/spotify"
+
+
+def start_spotify_login_redirect() -> str:
+    """Start OAuth (PKCE). Only call when the user explicitly connects—not on every page view."""
+    return get_spotify_oauth().get_authorize_url()
 
 def load_data():
     """Load alarms and devices from files."""
@@ -684,9 +613,7 @@ def run_health_check() -> Dict[str, Any]:
             if not sp:
                 # Try proactive refresh - token may have expired; UI may have succeeded with different timing
                 try:
-                    from spotify_client import load_token_simple, refresh_token_simple
-                    token = load_token_simple()
-                    if token and refresh_token_simple(token):
+                    if refresh_token_if_needed():
                         _reset_spotify_client()
                         sp = get_spotify_client()
                         logger.info("Health check: token refreshed, retrying Spotify connection")
@@ -911,7 +838,7 @@ def send_health_check_email(health_results: Dict[str, Any]) -> bool:
         timestamp_str = datetime.fromtimestamp(health_results['timestamp']).strftime('%Y-%m-%d %H:%M:%S')
         
         body_lines = [
-            f"Wakeify Health Check Results",
+            "Wakeify Health Check Results",
             f"Timestamp: {timestamp_str}",
             "",
             f"Overall Status: {health_results['overall_status'].upper()}",
@@ -933,13 +860,13 @@ def send_health_check_email(health_results: Dict[str, Any]) -> bool:
             body_lines.append(f"  {status_icon} {device['device_name']}")
             body_lines.append(f"    Alarm: {device['alarm_time']} (ID: {device['alarm_id']})")
             if device['available_in_spotify']:
-                body_lines.append(f"    Status: Available in Spotify API")
+                body_lines.append("    Status: Available in Spotify API")
                 if device.get('is_active'):
-                    body_lines.append(f"    Active: Yes")
+                    body_lines.append("    Active: Yes")
             else:
-                body_lines.append(f"    Status: NOT available in Spotify API")
+                body_lines.append("    Status: NOT available in Spotify API")
             if device.get('mdns_discoverable'):
-                body_lines.append(f"    mDNS: Discoverable")
+                body_lines.append("    mDNS: Discoverable")
             if device.get('issues'):
                 for issue in device['issues']:
                     body_lines.append(f"    Issue: {issue}")
@@ -1178,7 +1105,7 @@ def _discover_upnp_avtransport_control_url(target_ip: str, timeout_s: float = 2.
             except socket.timeout:
                 break
             text = data.decode("utf-8", errors="ignore")
-            lines = [l.strip() for l in text.splitlines() if l.strip()]
+            lines = [line.strip() for line in text.splitlines() if line.strip()]
             location = None
             for line in lines:
                 if line.lower().startswith("location:"):
@@ -1675,7 +1602,7 @@ def run_alarm(alarm: Dict[str, Any]) -> None:
                 
                 # Log helpful guidance for common errors
                 if 'not_in_devices_by_deadline' in error_msg or 'manual authentication' in error_msg.lower():
-                    logger.warning(f"  → TROUBLESHOOTING: Device may need manual authentication via Spotify app")
+                    logger.warning("  → TROUBLESHOOTING: Device may need manual authentication via Spotify app")
                     logger.warning(f"  → ACTION: Open Spotify app, select device '{target_device_name}', play a song")
         
             
@@ -1748,7 +1675,7 @@ def run_alarm(alarm: Dict[str, Any]) -> None:
                 logger.warning(f"  Alarm ID: {alarm_id}")
                 logger.warning(f"  Device: {target_device_name}")
                 logger.warning(f"  Timestamp: {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime())}")
-                logger.warning(f"  This failure has been logged to metrics.json for tracking")
+                logger.warning("  This failure has been logged to metrics.json for tracking")
                 logger.warning("=" * 60)
         except Exception:
             pass
@@ -1791,7 +1718,6 @@ def run_alarm(alarm: Dict[str, Any]) -> None:
 def prewarm_device(alarm: Dict[str, Any]) -> None:
     """Prewarm device 60 seconds before alarm time to wake it up."""
     try:
-        alarm_id = alarm.get('id')
         target_device_name = alarm.get("device_name", DEFAULT_SPEAKER)
         
         # Find device profile
@@ -1904,9 +1830,6 @@ def schedule_health_check():
         # If target time is in the past today, start from tomorrow
         if target_time <= now:
             target_time += timedelta(days=1)
-        
-        # Calculate days until next run (accounting for interval)
-        days_until_next = interval_days
         
         # If we have a last_check, calculate from there
         last_check = health_check_settings.get("last_check")
@@ -2079,9 +2002,6 @@ def background_device_registration():
             if sp and alarm_config.targets:
                 try:
                     devices = _retry_spotify_api(lambda c: c.devices(), max_retries=2) or {}
-                    spotify_device_names = {
-                        d['name'].upper() for d in devices.get('devices', [])
-                    }
                 except (EOFError, spotipy.SpotifyException) as e:
                     if isinstance(e, spotipy.SpotifyException) and e.http_status == 401:
                         logger.warning("401 Unauthorized checking Spotify devices - token may be expired")
@@ -2097,8 +2017,12 @@ def background_device_registration():
                         if not device.ip:
                             continue
                             
-                        device_found = any(device.name.upper() in d['name'].upper() or d['name'].upper() in device.name.upper() 
-                                          for d in devices.get('devices', []))
+                        device_found = any(
+                            device.name.upper() in d['name'].upper()
+                            or d['name'].upper() in device.name.upper()
+                            for d in devices.get('devices', [])
+                            if not d.get('is_restricted')
+                        )
                         
                         if not device_found:
                             try:
@@ -2128,9 +2052,7 @@ def background_spotify_token_refresh():
             first_run = False
             # Explicitly refresh and persist token (preserves refresh_token; refreshes 5 min before expiry)
             try:
-                from spotify_client import load_token_simple, refresh_token_simple
-                token = load_token_simple()
-                if token and refresh_token_simple(token):
+                if refresh_token_if_needed():
                     logger.debug("Spotify token proactively refreshed and saved")
             except Exception as e:
                 logger.debug(f"Proactive token refresh skipped: {e}")
@@ -2299,6 +2221,8 @@ def background_cache_refresh():
                             lambda c: c.devices(), max_retries=2
                         ) or {}
                         for dev in spotify_devices.get('devices', []):
+                            if dev.get('is_restricted'):
+                                continue
                             dev_name = dev.get('name', 'Unknown')
                             if dev_name not in device_names_seen:
                                 devices_list.append({
@@ -2365,27 +2289,25 @@ async def home(request: Request):
     error = request.query_params.get("error")
     auth_error_msg = _auth_error_message(error, None) if error else None
     
-    # Check Spotify connection status
-    sp = get_spotify_client()
+    # Check Spotify connection status (network/token work off the event loop)
+    sp = await asyncio.to_thread(get_spotify_client)
     is_connected = sp is not None
     
     if not is_connected:
-        # Show connection screen
-            return templates.TemplateResponse("index.html", {
-                "request": request,
+        return templates.TemplateResponse("index.html", {
+            "request": request,
             "alarms": alarms,
-                "playlists": [],
-                "devices": [],
+            "playlists": [],
+            "devices": [],
             "default_speaker": DEFAULT_SPEAKER,
             "default_volume": DEFAULT_VOLUME,
             "default_shuffle": DEFAULT_SHUFFLE,
             "spotify_connected": False,
-            "spotify_auth_url": sp_oauth.get_authorize_url(),
+            "spotify_auth_url": SPOTIFY_CONNECT_PATH,
             "auth_error": auth_error_msg,
-            "auth_success": connected
+            "auth_success": connected,
         })
-    
-        # Get Spotify playlists (cached)
+
     playlists = []
     try:
         global playlist_cache, playlist_cache_timestamp
@@ -2396,11 +2318,7 @@ async def home(request: Request):
                 logger.warning("Cannot fetch playlists: Spotify client is not available. Token may be missing or invalid.")
             else:
                 try:
-                    # Use retry mechanism for API call
-                    playlists_response = _retry_spotify_api(
-                        lambda c: c.current_user_playlists(limit=50)
-                    )
-                    playlists = (playlists_response or {}).get('items', [])
+                    playlists = await asyncio.to_thread(playlists_for_web)
                     playlist_cache = playlists
                     playlist_cache_timestamp = time.time()
                 except EOFError as e:
@@ -2409,7 +2327,7 @@ async def home(request: Request):
                     playlists = []
                 except spotipy.SpotifyException as e:
                     if e.http_status == 401:
-                        logger.error(f"401 Unauthorized getting playlists - token expired or invalid")
+                        logger.error("401 Unauthorized getting playlists - token expired or invalid")
                         _reset_spotify_client_on_401()
                     else:
                         logger.error(f"Spotify API error getting playlists (HTTP {e.http_status}): {e}")
@@ -2470,7 +2388,9 @@ async def home(request: Request):
                     
                     # Fallback to instance_name if extraction failed
                     if not device_name:
-                        device_name = device.instance_name or device.name
+                        device_name = device.instance_name or (
+                            f"Device at {device.ip}" if device.ip else "Unknown device"
+                        )
                     
                     all_devices.append({
                         "name": device_name,
@@ -2484,6 +2404,8 @@ async def home(request: Request):
                     try:
                         devices_response = _retry_spotify_api(lambda c: c.devices(), max_retries=2)
                         for dev in (devices_response or {}).get('devices', []):
+                            if dev.get('is_restricted'):
+                                continue
                             dev_name = dev.get('name', 'Unknown')
                             if dev_name.upper() not in mdn_device_names:
                                 all_devices.append({
@@ -2549,22 +2471,18 @@ async def get_playlists():
             raise HTTPException(status_code=401, detail=error_detail)
         
         try:
-            # Use retry mechanism for API call
-            playlists_response = _retry_spotify_api(
-                lambda c: c.current_user_playlists(limit=50)
-            )
-            return {"playlists": (playlists_response or {}).get('items', [])}
+            return {"playlists": get_api_wrapper().get_playlists()}
         except EOFError as e:
             logger.error(f"EOFError getting playlists (interactive auth attempted during API call): {e}")
             _reset_spotify_client()
             raise HTTPException(status_code=401, detail="Spotify authentication required. Please re-authenticate.")
         except spotipy.SpotifyException as e:
             if e.http_status == 401:
-                logger.error(f"401 Unauthorized getting playlists - token expired or invalid")
+                logger.error("401 Unauthorized getting playlists - token expired or invalid")
                 _reset_spotify_client_on_401()
                 raise HTTPException(status_code=401, detail="Spotify authentication expired. Please re-authenticate.")
             elif e.http_status == 429:
-                logger.error(f"Rate limit exceeded getting playlists")
+                logger.error("Rate limit exceeded getting playlists")
                 raise HTTPException(status_code=429, detail="Spotify API rate limit exceeded. Please try again later.")
             else:
                 logger.error(f"Spotify API error getting playlists (HTTP {e.http_status}): {e}")
@@ -2601,11 +2519,11 @@ async def get_spotify_devices():
         raise HTTPException(status_code=401, detail="Spotify authentication required. Please re-authenticate.")
     except spotipy.SpotifyException as e:
         if e.http_status == 401:
-            logger.error(f"401 Unauthorized getting Spotify devices - token expired or invalid")
+            logger.error("401 Unauthorized getting Spotify devices - token expired or invalid")
             _reset_spotify_client_on_401()
             raise HTTPException(status_code=401, detail="Spotify authentication expired. Please re-authenticate.")
         elif e.http_status == 429:
-            logger.error(f"Rate limit exceeded getting Spotify devices")
+            logger.error("Rate limit exceeded getting Spotify devices")
             raise HTTPException(status_code=429, detail="Spotify API rate limit exceeded. Please try again later.")
         else:
             logger.error(f"Spotify API error getting devices (HTTP {e.http_status}): {e}")
@@ -2739,6 +2657,8 @@ async def get_devices():
                         lambda c: c.devices(), max_retries=2
                     ) or {}
                     for dev in spotify_devices.get('devices', []):
+                        if dev.get('is_restricted'):
+                            continue
                         dev_name = dev.get('name', 'Unknown')
                         # Only add if not already in list from config or mDNS
                         if dev_name not in device_names_seen:
@@ -2812,13 +2732,16 @@ async def refresh_devices():
 async def disconnect_spotify():
     """Disconnect from Spotify by deleting token."""
     try:
-        # Delete token file
         if TOKEN_FILE.exists():
             TOKEN_FILE.unlink()
-        
-        # Clear global spotify client and caches
+        for pending_name in (".oauth_pending", ".pkce_verifier"):
+            pending = TOKEN_FILE.parent / (TOKEN_FILE.name + pending_name)
+            if pending.exists():
+                pending.unlink()
+
+        reset_spotify_all()
         _reset_spotify_client()
-        
+
         logger.info("Spotify disconnected")
         return {"status": "success", "message": "Disconnected from Spotify"}
     except Exception as e:
@@ -2883,7 +2806,7 @@ async def update_health_check_settings(request: Request):
                 if not (0 <= hour <= 23 and 0 <= minute <= 59):
                     raise ValueError("Invalid time values")
                 health_check_settings["time"] = time_str
-            except (ValueError, IndexError) as e:
+            except (ValueError, IndexError):
                 raise HTTPException(status_code=400, detail=f"Invalid time format: {time_str}. Expected HH:MM")
         
         if "email" in data:
@@ -3050,7 +2973,7 @@ async def browse_local_backup_folders(path: str = ""):
         base = "/" + base
     p = Path(base).expanduser().resolve()
     if not _is_path_allowed(str(p)):
-        raise HTTPException(status_code=400, detail=f"Path not allowed (use /media, /mnt, /data, /home)")
+        raise HTTPException(status_code=400, detail="Path not allowed (use /media, /mnt, /data, /home)")
     if not p.exists():
         # Fallback to first existing root
         for root in _BROWSE_ROOTS:
@@ -3473,7 +3396,7 @@ async def stop_current_playback():
             if e.http_status == 404 or "NO_ACTIVE_DEVICE" in str(e):
                 return {"status": "info", "message": "No active device found"}
             elif e.http_status == 401:
-                logger.error(f"401 Unauthorized stopping playback - token expired or invalid")
+                logger.error("401 Unauthorized stopping playback - token expired or invalid")
                 _reset_spotify_client_on_401()
                 raise HTTPException(status_code=401, detail="Spotify authentication expired. Please re-authenticate.")
             else:
@@ -3499,6 +3422,7 @@ def _auth_error_message(spotify_error: Optional[str], exception: Optional[Except
             "invalid_client": "Invalid Spotify app credentials. Check SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET.",
             "invalid_scope": "Invalid permission scope requested.",
             "no_code": "Missing authorization code. Please try connecting again.",
+            "state_mismatch": "Login session expired or invalid. Click Connect Spotify and complete login without restarting the app.",
             "auth_failed": "Authentication failed. Check container logs for details.",
         }.get(spotify_error.lower(), f"Spotify error: {spotify_error}")
         return msg
@@ -3509,6 +3433,16 @@ def _auth_error_message(spotify_error: Optional[str], exception: Optional[Except
         if "401" in err_str or "invalid_client" in err_str:
             return "Invalid app credentials. Check SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET in .env."
     return "Authentication failed. Check container logs for details."
+
+
+@app.get(SPOTIFY_CONNECT_PATH)
+async def connect_spotify():
+    """Redirect to Spotify authorize (generates PKCE once per explicit user click)."""
+    try:
+        return RedirectResponse(url=start_spotify_login_redirect())
+    except Exception as e:
+        logger.error(f"Error starting Spotify login: {e}", exc_info=True)
+        return RedirectResponse(url="/?error=auth_failed")
 
 
 @app.get("/callback")
@@ -3524,16 +3458,23 @@ async def callback(request: Request):
     if not code:
         logger.error("Missing authorization code in callback")
         return RedirectResponse(url="/?error=no_code")
-    
+
+    state = request.query_params.get("state")
+    if not validate_oauth_state(state):
+        logger.error("OAuth state mismatch (possible CSRF or stale login)")
+        clear_oauth_pending()
+        return RedirectResponse(url="/?error=state_mismatch")
+
     try:
         # Exchange code for token
         # Use check_cache=False to force using the new authorization code.
         # Without this, spotipy would try to validate/refresh the cached token first,
         # which fails when re-authenticating after token revocation or expiry.
-        sp_oauth.get_access_token(code, check_cache=False)
-        
+        oauth = get_spotify_oauth()
+        oauth.get_access_token(code, check_cache=False)
+
         # Verify token was saved by spotipy (it saves automatically to cache_path)
-        token_info = sp_oauth.get_cached_token()
+        token_info = oauth.get_cached_token()
         if not token_info:
             raise ValueError("Failed to get token after OAuth exchange")
         
@@ -3549,9 +3490,9 @@ async def callback(request: Request):
             except Exception as e:
                 logger.warning(f"Could not set token file permissions: {e}")
         
-        # Reset the Spotify client so get_spotify_client() picks up the new token
+        reset_spotify_all()
         _reset_spotify_client()
-        
+
         logger.info("Spotify authentication successful")
         return RedirectResponse(url="/?connected=true")
             
@@ -3566,7 +3507,6 @@ async def callback(request: Request):
 
 if __name__ == "__main__":
     import uvicorn
-    import ssl
     
     # SSL certificate paths
     ssl_dir = BASE_DIR / "ssl"
@@ -3584,7 +3524,7 @@ if __name__ == "__main__":
         logger.error("Certificates are auto-generated on first container start.")
         raise FileNotFoundError(f"SSL certificates required but not found. Expected: {cert_file}, {key_file}")
     
-    logger.info(f"Starting Wakeify with HTTPS on port 443")
+    logger.info("Starting Wakeify with HTTPS on port 443")
     # Start with HTTPS only
     uvicorn.run(
         app, 

@@ -843,9 +843,7 @@
       <p style="color: var(--text-muted); max-width: 480px; margin: 0 auto;">
         Tap the button below to authorize Wakeify. We use Spotify Connect exclusively for discovery and playback.
       </p>
-      {% if spotify_auth_url %}
-      <a class="btn btn-primary" style="justify-content: center;" href="{{ spotify_auth_url }}">Connect Spotify Account</a>
-      {% endif %}
+      <a class="btn btn-primary" style="justify-content: center;" href="{{ spotify_auth_url or '/connect/spotify' }}">Connect Spotify Account</a>
       <p style="font-size: 0.8rem; color: var(--text-muted);">
         You will return here once authorization is complete.
       </p>
