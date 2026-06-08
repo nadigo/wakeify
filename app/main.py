@@ -110,6 +110,16 @@ async def lifespan(app: FastAPI):
                 logger.info(f"Loaded {len(alarm_config.targets)} device profiles from {DEVICES_FILE}")
         except Exception as e:
             logger.debug(f"Could not load device profiles: {e}")
+
+    def _startup_reconcile():
+        try:
+            updated = _reconcile_all_device_profiles(timeout_s=2.0)
+            if updated:
+                logger.info("Startup reconcile corrected %d device profile(s)", updated)
+        except Exception as e:
+            logger.debug("Startup reconcile failed: %s", e)
+
+    threading.Thread(target=_startup_reconcile, daemon=True).start()
     
     # Initialize scheduler - use TZ env for timezone (matches container/system TZ)
     scheduler_tz = os.getenv("TZ", "America/New_York")
@@ -950,7 +960,81 @@ def _public_base_url() -> str:
     return "https://localhost"
 
 
+def _sync_local_backup_ip_for_profile(profile) -> None:
+    """Keep local-backup device_ip aligned when a profile's network address changes."""
+    global local_backup_settings
+    backup_name = (local_backup_settings.get("device_name") or "").strip()
+    if not backup_name or not profile or not profile.ip:
+        return
+    if backup_name.lower().strip() != (profile.name or "").lower().strip():
+        return
+    current_ip = (local_backup_settings.get("device_ip") or "").strip()
+    if current_ip != profile.ip:
+        local_backup_settings["device_ip"] = profile.ip
+        save_local_backup_settings()
+        logger.info("Updated local backup device_ip for %s to %s", backup_name, profile.ip)
+
+
+def _save_device_profiles() -> None:
+    """Persist alarm_config.targets to devices.json."""
+    if not alarm_config:
+        return
+    try:
+        device_data = {
+            "devices": [d.model_dump() for d in alarm_config.targets],
+            "last_updated": str(time.time()),
+        }
+        with open(DEVICES_FILE, "w") as f:
+            json.dump(device_data, f, indent=2)
+    except Exception as e:
+        logger.error("Failed to save device profiles: %s", e)
+
+
+def _reconcile_all_device_profiles(timeout_s: float = 2.0) -> int:
+    """Reconcile every stored profile against live mDNS. Returns count updated."""
+    if not alarm_config or not alarm_config.targets:
+        return 0
+    try:
+        from device_registry import DeviceRegistry
+        registry = DeviceRegistry(alarm_config)
+        updated = 0
+        for profile in list(alarm_config.targets):
+            if registry.reconcile_profile_network(profile, timeout_s=timeout_s):
+                _sync_local_backup_ip_for_profile(profile)
+                updated += 1
+        return updated
+    except Exception as e:
+        logger.debug("Reconcile all profiles failed: %s", e)
+        return 0
+
+
+def _reconcile_device_profile(device_name: str, timeout_s: float = 2.0):
+    """Resolve live speaker address via mDNS and correct stale devices.json cache."""
+    if not alarm_config or not device_name:
+        return None
+    try:
+        from device_registry import DeviceRegistry
+        registry = DeviceRegistry(alarm_config)
+        profile = registry.find_profile(device_name)
+        if not profile:
+            return None
+        if registry.reconcile_profile_network(profile, timeout_s=timeout_s):
+            _sync_local_backup_ip_for_profile(profile)
+        return profile
+    except Exception as e:
+        logger.debug("Device network reconcile failed for %s: %s", device_name, e)
+        return None
+
+
+def _refresh_device_profile_ip(device_name: str, timeout_s: float = 2.0):
+    """Backward-compatible alias."""
+    return _reconcile_device_profile(device_name, timeout_s=timeout_s)
+
+
 def _resolve_device_ip(device_name: str) -> Optional[str]:
+    profile = _refresh_device_profile_ip(device_name, timeout_s=1.5)
+    if profile and profile.ip:
+        return profile.ip
     try:
         for d in devices:
             if d.get("name") == device_name and d.get("ip"):
@@ -1286,6 +1370,15 @@ def _airplay_pyatv_cycle_worker(
             await storage.save()
             atv = await connect(conf, loop, storage=storage)
             try:
+                # Set alarm volume once; pyatv resets volume on each stream_file unless blocked
+                if volume_percent >= 0:
+                    await atv.audio.set_volume(float(volume_percent))
+
+                async def _preserve_user_volume(_level: float) -> None:
+                    pass
+
+                atv.audio.set_volume = _preserve_user_volume
+
                 idx = 0
                 while not airplay_stop_event.is_set():
                     if stop_deadline_ts and time.time() >= stop_deadline_ts:
@@ -1430,6 +1523,11 @@ def run_alarm(alarm: Dict[str, Any]) -> None:
             if (profile.name or "").lower().strip() == target_lower:
                 device_profile = profile
                 break
+
+        if device_profile:
+            reconciled = _reconcile_device_profile(target_device_name, timeout_s=2.0)
+            if reconciled:
+                device_profile = reconciled
         
         # If no profile found, try to discover the device via mDNS and create profile with IP
         if not device_profile:
@@ -1720,42 +1818,42 @@ def prewarm_device(alarm: Dict[str, Any]) -> None:
     try:
         target_device_name = alarm.get("device_name", DEFAULT_SPEAKER)
         
-        # Find device profile
-        device_profile = None
-        for profile in alarm_config.targets:
-            if profile.name == target_device_name:
-                device_profile = profile
-                break
-        
-        # If no profile, try to discover the device
+        device_profile = _reconcile_device_profile(target_device_name, timeout_s=2.0)
         if not device_profile:
+            for profile in alarm_config.targets:
+                if (profile.name or "").lower().strip() == target_device_name.lower().strip():
+                    device_profile = profile
+                    break
+
+        wake_ip = None
+        wake_port = 80
+        wake_cpath = "/spotifyconnect/zeroconf"
+        if device_profile:
             try:
-                from alarm_playback.discovery import discover_all_connect_devices
-                all_devices = discover_all_connect_devices(timeout_s=2.0)
-                
-                for dev in all_devices:
-                    # Try to match device name
-                    if (target_device_name.lower() in dev.instance_name.lower() or
-                        dev.instance_name.lower() in target_device_name.lower()):
-                        device_profile = DeviceProfile(
-                            name=dev.instance_name,
-                            ip=dev.ip,
-                            port=dev.port,
-                            cpath=dev.cpath or "/spotifyconnect/zeroconf",
-                            volume_preset=DEFAULT_VOLUME
-                        )
-                        break
+                from device_registry import DeviceRegistry
+                live = DeviceRegistry(alarm_config).discover_live_endpoint(device_profile, timeout_s=2.0)
+                if live and live.is_complete and live.ip:
+                    wake_ip = live.ip
+                    wake_port = live.port or 80
+                    wake_cpath = live.cpath or wake_cpath
+                elif device_profile.ip:
+                    wake_ip = device_profile.ip
+                    wake_port = device_profile.port or 80
+                    wake_cpath = device_profile.cpath or wake_cpath
             except Exception:
-                pass
-        
-        # Wake up device if we have IP
-        if device_profile and device_profile.ip:
+                if device_profile.ip:
+                    wake_ip = device_profile.ip
+                    wake_port = device_profile.port or 80
+                    wake_cpath = device_profile.cpath or wake_cpath
+
+        # Wake using live mDNS address (not stale cache)
+        if wake_ip:
             try:
                 from alarm_playback.fallback import _wake_device_via_ip
                 _wake_device_via_ip(
-                    device_profile.ip,
-                    device_profile.port or 80,
-                    device_profile.cpath or "/spotifyconnect/zeroconf",
+                    wake_ip,
+                    wake_port,
+                    wake_cpath,
                     target_device_name
                 )
             except Exception as e:
@@ -2072,9 +2170,12 @@ def background_cache_refresh():
     """Refresh device cache in background every 300s to keep it warm."""
     global device_cache, device_cache_timestamp, alarm_config, running, friendly_name_cache
     
+    first_run = True
     while running:
         try:
-            time.sleep(300)  # Wait 300 seconds (5 minutes) between refreshes (increased from 120s)
+            if not first_run:
+                time.sleep(300)  # Wait 300 seconds between refreshes
+            first_run = False
             
             # Skip if cache is still fresh (within 600s = 10 minutes)
             if device_cache_timestamp and (time.time() - device_cache_timestamp) < 600:
@@ -2098,6 +2199,15 @@ def background_cache_refresh():
                 if alarm_config.targets:
                     current_time = time.time()
                     for device in alarm_config.targets:
+                        # mDNS-first: correct stale devices.json before probing stored IP
+                        try:
+                            old_cache_key = (device.ip, device.port)
+                            if device_registry.reconcile_profile_network(device, timeout_s=1.5):
+                                friendly_name_cache.pop(old_cache_key, None)
+                                _sync_local_backup_ip_for_profile(device)
+                        except Exception as e:
+                            logger.debug(f"Network reconcile failed for {device.name}: {e}")
+
                         # Check friendly name cache first
                         cache_key = (device.ip, device.port)
                         fresh_name = device.name  # Default to saved name
@@ -2146,8 +2256,17 @@ def background_cache_refresh():
                                 logger.debug(f"getInfo/extract failed for {device.name}: {e}")
                                 fresh_name = device.name  # Fallback to saved name
                         
-                        # Health check uses getInfo internally, but we can use a longer timeout since we're not in a hurry
+                        # Health check on reconciled address
                         health_info = check_device_health(device.ip, device.port, device.cpath, timeout_s=1.0)
+                        if not health_info.get("responding"):
+                            try:
+                                if device_registry.reconcile_profile_network(device, timeout_s=2.0):
+                                    _sync_local_backup_ip_for_profile(device)
+                                    health_info = check_device_health(
+                                        device.ip, device.port, device.cpath, timeout_s=1.0
+                                    )
+                            except Exception as e:
+                                logger.debug(f"Retry reconcile after health fail for {device.name}: {e}")
                         devices_list.append({
                             "name": fresh_name,  # Use fresh name from getInfo
                             "ip": device.ip,
@@ -2200,6 +2319,15 @@ def background_cache_refresh():
                         dev_name = dev.instance_name or f"Device at {dev.ip}"
                     
                     if dev_name not in device_names_seen and dev.ip and dev.port:
+                        for stored in alarm_config.targets:
+                            try:
+                                if device_registry.profile_matches_discovery(stored, dev, dev_name):
+                                    if device_registry.sync_profile_from_discovery(stored, dev):
+                                        device_registry._persist_profiles()
+                                        _sync_local_backup_ip_for_profile(stored)
+                            except Exception:
+                                pass
+
                         health_info = check_device_health(dev.ip, dev.port, dev.cpath or "/", timeout_s=1.0)
                         devices_list.append({
                             "name": dev_name,
@@ -2552,47 +2680,55 @@ async def get_devices():
         devices_list = []
         device_names_seen = set()
         
-        # First, add devices from config - but refresh names from getInfo
+        from device_registry import DeviceRegistry
+        device_registry = DeviceRegistry(alarm_config)
+
+        # Stored profiles: mDNS-first reconcile, then health check on corrected address
         if alarm_config.targets:
             for device in alarm_config.targets:
-                # Try to get fresh friendly name from getInfo (overrides saved name)
-                fresh_name = device.name  # Default to saved name
                 try:
-                    from device_registry import DeviceRegistry
-                    device_registry = DeviceRegistry(alarm_config)
-                    # Create a discovery result-like object for getInfo call
+                    device_registry.reconcile_profile_network(device, timeout_s=1.5)
+                    _sync_local_backup_ip_for_profile(device)
+                except Exception as e:
+                    logger.debug("Reconcile failed for %s: %s", device.name, e)
+
+                fresh_name = device.name
+                try:
                     from alarm_playback.discovery import DiscoveryResult
                     discovery_result = DiscoveryResult(
-                        instance_name=device.name,
+                        instance_name=device.instance_name or device.name,
                         ip=device.ip,
                         port=device.port,
                         cpath=device.cpath,
-                        txt_records={}
+                        txt_records={},
                     )
-                    fresh_name = device_registry._extract_friendly_name(discovery_result)
-                    if not fresh_name:
-                        fresh_name = device.name
-                    # If we got a better name from getInfo, update the saved device profile
-                    elif fresh_name != device.name:
-                        try:
-                            # Update the device profile with the fresh name
-                            device.name = fresh_name
-                            alarm_config.save_device_profiles()
-                        except Exception:
-                            pass
+                    extracted = device_registry._extract_friendly_name(discovery_result)
+                    if extracted:
+                        fresh_name = extracted
+                        if extracted != device.name:
+                            device.name = extracted
+                            _save_device_profiles()
                 except Exception:
-                    fresh_name = device.name  # Fallback to saved name
-                
-                # Check if device is online
+                    pass
+
                 health_info = check_device_health(
-                    device.ip, 
-                    device.port, 
-                    device.cpath, 
-                    timeout_s=1.0
+                    device.ip,
+                    device.port,
+                    device.cpath,
+                    timeout_s=1.0,
                 )
-                
+                if not health_info.get("responding"):
+                    try:
+                        if device_registry.reconcile_profile_network(device, timeout_s=2.0):
+                            _sync_local_backup_ip_for_profile(device)
+                            health_info = check_device_health(
+                                device.ip, device.port, device.cpath, timeout_s=1.0
+                            )
+                    except Exception:
+                        pass
+
                 devices_list.append({
-                    "name": fresh_name,  # Use fresh name from getInfo if available
+                    "name": fresh_name,
                     "ip": device.ip,
                     "port": device.port,
                     "cpath": device.cpath,
@@ -2602,6 +2738,8 @@ async def get_devices():
                     "error": health_info.get('error')
                 })
                 device_names_seen.add(fresh_name)
+                if device.instance_name:
+                    device_names_seen.add(device.instance_name)
         
         # Then, discover devices via mDNS (run in thread to avoid blocking async event loop)
         try:
@@ -2613,21 +2751,21 @@ async def get_devices():
             mdns_devices = await loop.run_in_executor(None, discover_all_connect_devices, 2.0)  # Reduced from 5.0 to 2.0
             # Use DeviceRegistry to get names from device properties (getInfo)
             for dev in mdns_devices:
-                # Use DeviceRegistry to extract friendly name (tries getInfo first)
                 dev_name = None
                 try:
-                    if alarm_config:
-                        from device_registry import DeviceRegistry
-                        device_registry = DeviceRegistry(alarm_config)
-                        dev_name = device_registry._extract_friendly_name(dev)
+                    dev_name = device_registry._extract_friendly_name(dev)
                 except Exception as e:
                     logger.error(f"Error extracting friendly name for {dev.instance_name}: {e}")
-                
-                # Fallback to instance_name if extraction failed
+
                 if not dev_name:
                     dev_name = dev.instance_name or f"Device at {dev.ip}"
-                
-                # Only add if not already in list
+
+                if any(
+                    device_registry.profile_matches_discovery(p, dev, dev_name)
+                    for p in alarm_config.targets
+                ):
+                    continue
+
                 if dev_name not in device_names_seen:
                     # Check if device is online (skip health check for cached results)
                     if dev.ip and dev.port:
@@ -2721,9 +2859,16 @@ async def refresh_devices():
         logger.info("Cleared device cache - forcing fresh discovery")
         
         registry = DeviceRegistry(alarm_config)
+        updated = registry.reconcile_all_profiles(timeout_s=2.0)
+        for profile in alarm_config.targets:
+            _sync_local_backup_ip_for_profile(profile)
         registry.discover_devices(force_refresh=True)
-        
-        return {"status": "success", "message": "Devices refreshed and cache cleared"}
+
+        return {
+            "status": "success",
+            "message": "Devices refreshed and cache cleared",
+            "profiles_reconciled": updated,
+        }
     except Exception as e:
         logger.error(f"Error refreshing devices: {e}")
         raise HTTPException(status_code=500, detail=str(e))

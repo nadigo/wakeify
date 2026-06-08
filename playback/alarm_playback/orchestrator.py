@@ -318,17 +318,63 @@ class AlarmPlaybackEngine:
                 logger.warning(f"Bypassing primary path for {target_name} due to circuit breaker")
                 return self._failover(metrics, target_name, "circuit_breaker_open")
             
-            # Phase 2: Generic IP Wake-up (before mDNS discovery)
-            # Try to wake device via IP if we have device IP information
-            if target.ip:
+            # Phase 2: mDNS discovery first (authoritative for stationary speakers)
+            log_phase_start(logger, "discovery", target_name)
+            discovery_start = time.time()
+
+            discovery_result = mdns_discover_connect(target.name, timeout_s=self.cfg.timings.mdns_discovery_timeout_s)
+            metrics.discovered_ms = int((time.time() - discovery_start) * 1000)
+
+            if discovery_result.is_complete:
+                if discovery_result.ip and target.ip != discovery_result.ip:
+                    logger.info(
+                        "Correcting stale stored address for %s: %s -> %s (mDNS)",
+                        target_name,
+                        target.ip,
+                        discovery_result.ip,
+                    )
+                    target.ip = discovery_result.ip
+                if discovery_result.port:
+                    target.port = discovery_result.port
+                if discovery_result.cpath:
+                    target.cpath = discovery_result.cpath
+                if discovery_result.instance_name:
+                    target.instance_name = discovery_result.instance_name
+
+            if not discovery_result.is_complete:
+                logger.info(f"mDNS discovery failed for {target_name}, checking device registry")
+                if target.ip:
+                    from alarm_playback.discovery import DiscoveryResult
+                    discovery_result = DiscoveryResult(
+                        ip=target.ip,
+                        port=target.port or 80,
+                        cpath=target.cpath or "/spotifyconnect/zeroconf",
+                        instance_name=target.instance_name or target_name,
+                    )
+                    logger.info(
+                        "Using cached address for %s at %s:%s (mDNS unavailable)",
+                        target_name,
+                        discovery_result.ip,
+                        discovery_result.port,
+                    )
+                else:
+                    log_device_state_change(logger, target_name, "UNKNOWN", "DEEP_SLEEP_SUSPECTED")
+                    return self._failover(metrics, target_name, "no_mdns")
+
+            log_phase_end(logger, "discovery", target_name, metrics.discovered_ms,
+                         discovery_result.is_complete)
+
+            # Phase 3: IP wake-up using live mDNS address (not stale cache)
+            wake_ip = discovery_result.ip if discovery_result.is_complete else target.ip
+            if wake_ip:
                 log_phase_start(logger, "ip_wakeup", target_name)
                 ip_wakeup_start = time.time()
                 
                 try:
                     from .fallback import _wake_device_via_ip
-                    device_port = target.port or 80
-                    device_cpath = target.cpath or "/spotifyconnect/zeroconf"
-                    wake_success = _wake_device_via_ip(target.ip, device_port, device_cpath, target_name)
+                    device_port = discovery_result.port or target.port or 80
+                    device_cpath = discovery_result.cpath or target.cpath or "/spotifyconnect/zeroconf"
+                    wake_success = _wake_device_via_ip(wake_ip, device_port, device_cpath, target_name)
                     
                     ip_wakeup_duration = int((time.time() - ip_wakeup_start) * 1000)
                     log_phase_end(logger, "ip_wakeup", target_name, ip_wakeup_duration, wake_success)
@@ -400,47 +446,7 @@ class AlarmPlaybackEngine:
                 except Exception as e:
                     logger.debug(f"Generic IP wake-up failed for {target_name}: {e}")
                     log_phase_end(logger, "ip_wakeup", target_name, int((time.time() - ip_wakeup_start) * 1000), False)
-            
-            # Phase 3: T-60s Pre-warm - mDNS discovery (fallback)
-            log_phase_start(logger, "discovery", target_name)
-            discovery_start = time.time()
-            
-            discovery_result = mdns_discover_connect(target.name, timeout_s=self.cfg.timings.mdns_discovery_timeout_s)
-            metrics.discovered_ms = int((time.time() - discovery_start) * 1000)
-            
-            # Update device profile with instance_name if discovered
-            if discovery_result.is_complete and discovery_result.instance_name:
-                if not target.instance_name:
-                    target.instance_name = discovery_result.instance_name
-                    logger.debug(f"Stored instance_name '{discovery_result.instance_name}' for device profile '{target.name}'")
-            
-            # If mDNS discovery failed, try to use already discovered device profile
-            if not discovery_result.is_complete:
-                logger.info(f"mDNS discovery failed for {target_name}, checking device registry")
-                try:
-                    discovered_device = self._get_target_profile(target_name)
-                    if discovered_device and discovered_device.ip:
-                        # Create a discovery result from the device profile
-                        from alarm_playback.discovery import DiscoveryResult
-                        discovery_result = DiscoveryResult(
-                            ip=discovered_device.ip,
-                            port=discovered_device.port or 80,
-                            cpath=discovered_device.cpath or "/spotifyconnect/zeroconf",
-                            instance_name=target_name
-                        )
-                        logger.info(f"Using discovered device profile as Spotify Connect device: {target_name} at {discovery_result.ip}:{discovery_result.port} (cpath: {discovery_result.cpath})")
-                    else:
-                        log_device_state_change(logger, target_name, "UNKNOWN", "DEEP_SLEEP_SUSPECTED")
-                        return self._failover(metrics, target_name, "no_mdns")
-                except ValueError:
-                    # Device not in registry, cannot proceed
-                    log_device_state_change(logger, target_name, "UNKNOWN", "DEEP_SLEEP_SUSPECTED")
-                    return self._failover(metrics, target_name, "no_mdns")
-            
-            log_phase_end(logger, "discovery", target_name, metrics.discovered_ms, 
-                         discovery_result.is_complete)
-            
-            
+
             # Phase 4: T-30s Activate - getInfo check
             log_phase_start(logger, "getinfo", target_name)
             getinfo_start = time.time()

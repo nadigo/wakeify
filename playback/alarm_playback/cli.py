@@ -3,12 +3,10 @@ CLI for manual testing of alarm playback system
 """
 
 import click
-import json
 import sys
 import os
-from typing import Optional
 
-from .config import AlarmPlaybackConfig, DeviceProfile
+from .config import AlarmPlaybackConfig
 from .discovery import mdns_discover_connect, discover_all_connect_devices
 from .zeroconf_client import get_info, add_user, check_device_health
 from .spotify_api import SpotifyApiWrapper, TokenManager

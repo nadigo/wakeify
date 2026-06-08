@@ -7,7 +7,7 @@ import time
 import logging
 from threading import Event
 from typing import Dict, List, Optional
-from zeroconf import ServiceBrowser, ServiceListener, Zeroconf, ServiceInfo
+from zeroconf import ServiceBrowser, ServiceListener, Zeroconf
 
 from .models import DiscoveryResult
 
@@ -166,7 +166,7 @@ def mdns_discover_connect(instance_hint: Optional[str] = None, timeout_s: float 
     
     try:
         # Browse for Spotify Connect services
-        logger.info(f"Browsing for services of type: _spotify-connect._tcp.local.")
+        logger.info("Browsing for services of type: _spotify-connect._tcp.local.")
         browser = ServiceBrowser(zeroconf, "_spotify-connect._tcp.local.", listener)
         
         # Wait for discovery

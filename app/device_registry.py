@@ -2,8 +2,11 @@
 Device Registry for automatic device discovery and profile management
 """
 
+import json
 import logging
+import os
 import time
+from pathlib import Path
 from typing import List, Optional, Dict, Any
 from dataclasses import dataclass
 
@@ -61,17 +64,38 @@ class DeviceRegistry:
         logger.info("Starting device discovery...")
         
         try:
-            # Discover all Spotify Connect devices
             discovered_devices = discover_all_connect_devices(timeout_s=3.0)
             logger.debug(f"Discovered {len(discovered_devices)} Spotify Connect devices")
-            
-            # Convert to device profiles
-            device_profiles = []
-            for device in discovered_devices:
-                profile = self._create_device_profile(device)
-                if profile:
+
+            device_profiles: List[DeviceProfile] = []
+            matched_existing = set()
+            profiles_changed = False
+
+            for discovered in discovered_devices:
+                friendly = self._extract_friendly_name(discovered)
+                matched = False
+                for profile in self.config.targets:
+                    if self.profile_matches_discovery(profile, discovered, friendly):
+                        if self.sync_profile_from_discovery(profile, discovered):
+                            profiles_changed = True
+                        device_profiles.append(profile)
+                        matched_existing.add(id(profile))
+                        matched = True
+                        break
+                if not matched:
+                    profile = self._create_device_profile(discovered)
+                    if profile:
+                        self.config.targets.append(profile)
+                        device_profiles.append(profile)
+                        profiles_changed = True
+                        logger.info(f"Created profile for {profile.name} at {profile.ip}:{profile.port}")
+
+            if profiles_changed:
+                self._persist_profiles()
+
+            for profile in self.config.targets:
+                if id(profile) not in matched_existing and profile not in device_profiles:
                     device_profiles.append(profile)
-                    logger.info(f"Created profile for {profile.name} at {profile.ip}:{profile.port}")
             
             # Update cache
             self.discovery_cache = {
@@ -82,7 +106,7 @@ class DeviceRegistry:
             # Update device status
             self._update_device_status(device_profiles)
             
-            logger.info(f"Device discovery completed: {len(device_profiles)} profiles created")
+            logger.info(f"Device discovery completed: {len(device_profiles)} profile(s)")
             return device_profiles
             
         except Exception as e:
@@ -356,24 +380,162 @@ class DeviceRegistry:
             logger.error(f"Failed to refresh status for {device_name}: {e}")
             return None
     
+    def _profile_matching_names(self, profile: DeviceProfile) -> set:
+        """All names that identify a stored device profile."""
+        names = set()
+        for value in [profile.name, profile.instance_name] + list(profile.spotify_device_names or []):
+            if value:
+                names.add(value.lower().strip())
+        return names
+
+    def profile_matches_discovery(
+        self,
+        profile: DeviceProfile,
+        discovery_result,
+        friendly_name: Optional[str] = None,
+    ) -> bool:
+        """Return True if an mDNS result belongs to the stored profile."""
+        matching = self._profile_matching_names(profile)
+        instance = (discovery_result.instance_name or "").lower().strip()
+        friendly = (friendly_name or "").lower().strip()
+        candidates = [c for c in [instance, friendly] if c]
+        for cand in candidates:
+            for stored in matching:
+                if cand == stored or stored in cand or cand in stored:
+                    return True
+        return False
+
+    def _persist_profiles(self) -> None:
+        """Write config.targets to devices.json (works with AlarmPlaybackConfig or AlarmSystemConfig)."""
+        devices_file = Path(os.getenv("BASE_DIR", "/data/wakeify")) / "data" / "devices.json"
+        try:
+            device_data = {
+                "devices": [d.model_dump() for d in self.config.targets],
+                "last_updated": str(time.time()),
+            }
+            with open(devices_file, "w") as f:
+                json.dump(device_data, f, indent=2)
+            logger.info("Saved %d device profile(s) to %s", len(self.config.targets), devices_file)
+        except Exception as e:
+            logger.error("Failed to save device profiles: %s", e)
+
+    def sync_profile_from_discovery(self, profile: DeviceProfile, discovery_result) -> bool:
+        """Apply IP/port/cpath from mDNS to a stored profile. Returns True if changed."""
+        if not discovery_result.is_complete:
+            return False
+
+        changed = False
+        if discovery_result.ip and profile.ip != discovery_result.ip:
+            logger.info(
+                "Correcting stale stored address for %s: %s -> %s (mDNS)",
+                profile.name,
+                profile.ip,
+                discovery_result.ip,
+            )
+            profile.ip = discovery_result.ip
+            changed = True
+
+        new_port = discovery_result.port or profile.port
+        if new_port and profile.port != new_port:
+            profile.port = new_port
+            changed = True
+
+        new_cpath = discovery_result.cpath or profile.cpath
+        if new_cpath and profile.cpath != new_cpath:
+            profile.cpath = new_cpath
+            changed = True
+
+        if discovery_result.instance_name and profile.instance_name != discovery_result.instance_name:
+            profile.instance_name = discovery_result.instance_name
+            changed = True
+
+        return changed
+
+    def discover_live_endpoint(self, profile: DeviceProfile, timeout_s: float = 2.0):
+        """Return the speaker's live mDNS endpoint (authoritative for stationary devices)."""
+        try:
+            result = mdns_discover_connect(profile.name, timeout_s=timeout_s)
+            if result.is_complete and self.profile_matches_discovery(profile, result):
+                return result
+
+            for dev in discover_all_connect_devices(timeout_s=timeout_s):
+                friendly = self._extract_friendly_name(dev)
+                if self.profile_matches_discovery(profile, dev, friendly):
+                    return dev
+        except Exception as e:
+            logger.debug("mDNS lookup failed for %s: %s", profile.name, e)
+        return None
+
+    def reconcile_profile_network(self, profile: DeviceProfile, timeout_s: float = 2.0) -> bool:
+        """
+        Align stored network info with the live LAN advertisement.
+
+        Stationary speakers keep the same mDNS name; a wrong stored IP is stale cache,
+        not a move. mDNS is trusted over devices.json when they disagree.
+        """
+        live = self.discover_live_endpoint(profile, timeout_s=timeout_s)
+        if live:
+            if self.sync_profile_from_discovery(profile, live):
+                self._persist_profiles()
+                return True
+            return False
+
+        if profile.ip:
+            health = check_device_health(
+                profile.ip,
+                profile.port or 80,
+                profile.cpath or "/spotifyconnect/zeroconf",
+                timeout_s=1.0,
+            )
+            if not health.get("responding"):
+                logger.warning(
+                    "Stored address for %s (%s:%s) is unreachable and mDNS found nothing",
+                    profile.name,
+                    profile.ip,
+                    profile.port or 80,
+                )
+        return False
+
+    def refresh_profile_from_mdns(self, profile: DeviceProfile, timeout_s: float = 2.0) -> bool:
+        """Alias for reconcile_profile_network (mDNS-first cache correction)."""
+        return self.reconcile_profile_network(profile, timeout_s=timeout_s)
+
+    def find_profile(self, device_name: str) -> Optional[DeviceProfile]:
+        """Find a stored profile by name (case-insensitive)."""
+        key = (device_name or "").lower().strip()
+        for profile in self.config.targets:
+            if (profile.name or "").lower().strip() == key:
+                return profile
+            if profile.instance_name and profile.instance_name.lower().strip() == key:
+                return profile
+        return None
+
+    def reconcile_all_profiles(self, timeout_s: float = 2.0) -> int:
+        """Reconcile every stored profile against live mDNS. Returns count updated."""
+        updated = 0
+        for profile in list(self.config.targets):
+            if self.reconcile_profile_network(profile, timeout_s=timeout_s):
+                updated += 1
+        return updated
+
     def get_or_create_device_profile(self, device_name: str) -> Optional[DeviceProfile]:
         """Get existing device profile or create new one"""
-        # Check if we already have a profile
-        for profile in self.config.targets:
-            if profile.name == device_name:
-                return profile
-        
+        existing = self.find_profile(device_name)
+        if existing:
+            self.reconcile_profile_network(existing, timeout_s=1.5)
+            return existing
+
         # Try to discover and create new profile
         logger.info(f"Device {device_name} not found in registry, attempting discovery...")
         result = mdns_discover_connect(device_name, timeout_s=1.5)
-        
+
         if result.is_complete:
             profile = self._create_device_profile(result)
             if profile:
-                # Add to config and save
-                self.config.add_or_update_device_profile(profile)
+                self.config.targets.append(profile)
+                self._persist_profiles()
                 return profile
-        
+
         logger.warning(f"Could not create profile for device {device_name}")
         return None
     

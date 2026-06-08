@@ -149,7 +149,7 @@ def add_user(ip: str, port: int, cpath: str, mode: str, creds: Dict[str, Any], t
         
         # If 415 (Unsupported Media Type), try form-encoded data (some devices don't accept JSON format)
         if response.status_code == 415:
-            logger.debug(f"Device returned 415 for JSON, trying form-encoded data")
+            logger.debug("Device returned 415 for JSON, trying form-encoded data")
             try:
                 response = session.post(url, params=params, data=payload, timeout=timeout_s)
                 logger.debug(f"addUser form-encoded response: {response.status_code}")

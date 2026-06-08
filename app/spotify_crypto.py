@@ -14,8 +14,7 @@ import base64
 import hashlib
 import hmac
 import logging
-from typing import Tuple, Optional
-from cryptography.hazmat.primitives import hashes, serialization
+from typing import Tuple
 from cryptography.hazmat.primitives.asymmetric import dh
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.backends import default_backend
