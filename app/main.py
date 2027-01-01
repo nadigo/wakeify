@@ -60,7 +60,7 @@ except Exception:
 # Import the comprehensive playback engine
 from alarm_playback import AlarmPlaybackEngine
 from alarm_playback.config import AlarmPlaybackConfig, DeviceProfile
-from alarm_playback.token_storage import repair_token_scope_if_missing
+from alarm_playback.token_storage import can_sign_in_speakers, repair_token_scope_if_missing
 
 
 # Import APScheduler for better scheduling
@@ -129,11 +129,6 @@ async def lifespan(app: FastAPI):
     
     schedule_alarms()
     schedule_health_check()
-    
-    # Start background device registration (generic for all devices)
-    registration_thread = threading.Thread(target=background_device_registration, daemon=True)
-    registration_thread.start()
-    logger.info("Background device registration monitoring started (all devices)")
     
     # Start background cache refresh to keep device list warm
     cache_refresh_thread = threading.Thread(target=background_cache_refresh, daemon=True)
@@ -763,18 +758,17 @@ def run_health_check() -> Dict[str, Any]:
             except Exception:
                 pass
 
-            # Device has static config (ip + cpath) - alarm can wake it even when sleeping
-            key = device_name.lower().strip()
-            profile = device_profiles.get(key)
-            has_wakeable_config = bool(profile and profile.ip and profile.cpath)
-
             if not device_status["available_in_spotify"]:
-                # Spotify API only returns online devices; off/sleeping devices won't appear
-                device_status["issues"].append(f"Device '{device_name}' not in Spotify list (may be off or sleeping)")
-                # Don't add to results.issues when device is discoverable or has static config - alarm will wake it
-                device_reachable = device_status["mdns_discoverable"] or has_wakeable_config
-                if results["spotify_connection"]["api_accessible"] and not device_reachable:
-                    results["issues"].append(f"Alarm '{alarm_id}' ({alarm_time}): Device '{device_name}' not available in Spotify")
+                device_status["issues"].append(f"Device '{device_name}' not in Spotify list")
+                if results["spotify_connection"]["api_accessible"]:
+                    if can_sign_in_speakers():
+                        fix = f"open the Spotify app and play a song on '{device_name}'"
+                    else:
+                        fix = "reconnect Spotify in Wakeify to grant the streaming permission"
+                    results["issues"].append(
+                        f"Alarm '{alarm_id}' ({alarm_time}): '{device_name}' is not signed in to Spotify, "
+                        f"so the alarm may use the local backup. To fix: {fix}."
+                    )
 
             results["devices"].append(device_status)
         
@@ -1858,6 +1852,14 @@ def prewarm_device(alarm: Dict[str, Any]) -> None:
                 )
             except Exception as e:
                 logger.warning(f"Prewarm failed for {target_device_name}: {e}")
+
+            # Sign the speaker in now so it is visible in Spotify by alarm time
+            try:
+                from alarm_playback.fallback import sign_in_speaker
+                known_names = device_profile.get_all_matching_names() if device_profile else []
+                sign_in_speaker(wake_ip, wake_port, wake_cpath, target_device_name, known_names)
+            except Exception as e:
+                logger.warning(f"Spotify sign-in failed for {target_device_name}: {e}")
             
     except Exception as e:
         logger.error(f"Error during prewarm for alarm {alarm.get('id', 'unknown')}: {e}")
@@ -2084,60 +2086,6 @@ def stop_alarm_playback(alarm_id: str):
         logger.error(f"Failed to stop AirPlay bridge for alarm {alarm_id}: {e}")
     
     logger.info(f"Removed alarm {alarm_id} from active playback tracking")
-
-def background_device_registration():
-    """Background task to register devices when not detected in Spotify (generic for all devices)."""
-    global alarm_config
-    
-    while running:
-        try:
-            if not alarm_config:
-                time.sleep(60)
-                continue
-            
-            # Check all devices in targets (generic for all speakers)
-            sp = get_spotify_client()
-            if sp and alarm_config.targets:
-                try:
-                    devices = _retry_spotify_api(lambda c: c.devices(), max_retries=2) or {}
-                except (EOFError, spotipy.SpotifyException) as e:
-                    if isinstance(e, spotipy.SpotifyException) and e.http_status == 401:
-                        logger.warning("401 Unauthorized checking Spotify devices - token may be expired")
-                        _reset_spotify_client_on_401()
-                    continue
-                except Exception as e:
-                    logger.warning(f"Spotify devices fetch failed in registration thread: {e}")
-                    continue
-                try:
-                    
-                    # Check each device in targets
-                    for device in alarm_config.targets:
-                        if not device.ip:
-                            continue
-                            
-                        device_found = any(
-                            device.name.upper() in d['name'].upper()
-                            or d['name'].upper() in device.name.upper()
-                            for d in devices.get('devices', [])
-                            if not d.get('is_restricted')
-                        )
-                        
-                        if not device_found:
-                            try:
-                                from alarm_playback.fallback import _mdns_auth_user_registration
-                                _mdns_auth_user_registration(device.ip, device.name)
-                            except Exception as e:
-                                logger.debug(f"mDNS auth registration failed for {device.name}: {e}")
-                            
-                except Exception as e:
-                    logger.warning(f"Device registration loop error: {e}")
-            
-            time.sleep(60)  # Check every minute
-            
-        except Exception as e:
-            logger.error(f"Error in background device registration: {e}")
-            time.sleep(60)
-
 
 def background_spotify_token_refresh():
     """Proactively refresh Spotify token every 30 min to avoid expiry during idle (tokens expire in ~1h)."""
@@ -3511,12 +3459,32 @@ async def play_alarm_now(alarm_id: str):
 
 @app.post("/stop_current_playback")
 async def stop_current_playback():
-    """Stop current Spotify playback."""
+    """Stop local backup playback and current Spotify playback."""
+    # Stop the local backup first: it plays over AirPlay, so Spotify reports nothing
+    # playing (or may be unreachable) while it runs.
+    backup_was_playing = airplay_bridge_thread is not None and airplay_bridge_thread.is_alive()
+    await asyncio.to_thread(_stop_airplay_bridge)
+
+    try:
+        result = _pause_spotify_playback()
+    except HTTPException as e:
+        if not backup_was_playing:
+            raise
+        logger.warning(f"Local backup stopped, but pausing Spotify failed: {e.detail}")
+        result = None
+
+    if backup_was_playing:
+        logger.info("Stopped local backup playback")
+        return {"status": "success", "message": "Playback stopped"}
+    return result
+
+
+def _pause_spotify_playback() -> Dict[str, str]:
+    """Pause Spotify if it is playing. Raises HTTPException on failure."""
     try:
         sp = get_spotify_client()
         if not sp:
-            _stop_airplay_bridge()
-            return {"status": "success", "message": "Stopped local fallback playback"}
+            return {"status": "info", "message": "Nothing is playing"}
         
         # Check if anything is playing
         try:
@@ -3533,7 +3501,6 @@ async def stop_current_playback():
         # Stop playback
         try:
             _retry_spotify_api(lambda c: c.pause_playback())
-            _stop_airplay_bridge()
             logger.info("Stopped current playback")
             return {"status": "success", "message": "Playback stopped"}
         except spotipy.SpotifyException as e:

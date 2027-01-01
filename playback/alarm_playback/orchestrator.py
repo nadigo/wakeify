@@ -10,6 +10,7 @@ from .models import PhaseMetrics, CloudDevice, CircuitBreakerState
 from .discovery import mdns_discover_connect
 from .zeroconf_client import get_info, add_user
 from .spotify_api import SpotifyApiWrapper, TokenManager
+from .token_storage import can_sign_in_speakers
 from .playback import stage_device, start_play, verify_device_ready
 # Adapters module removed - not needed for current implementation
 from .logging_utils import (
@@ -18,6 +19,10 @@ from .logging_utils import (
 )
 
 logger = get_logger(__name__)
+
+
+class AlarmFailedError(RuntimeError):
+    """The alarm cannot play through Spotify; the caller should start the local backup."""
 
 
 class AlarmPlaybackEngine:
@@ -80,6 +85,18 @@ class AlarmPlaybackEngine:
     def _playback_confirm_deadline_s(self) -> float:
         """Seconds to wait for is_playing after start_playback; Connect is often slower than 2s."""
         return max(float(self.cfg.timings.failover_fire_after_s), 8.0)
+    
+    def _require_playback(self, metrics: PhaseMetrics, device_id: str, target_name: str) -> None:
+        """Wait until Spotify reports music playing on the device; fail the alarm if it never does."""
+        confirm_s = self._playback_confirm_deadline_s()
+        logger.info(f"Playback started, confirming is_playing within {confirm_s:.1f}s...")
+        deadline = time.time() + confirm_s
+        while time.time() < deadline:
+            if verify_device_ready(self.api, device_id, timeout_s=self.cfg.timings.verify_device_ready_timeout_s):
+                logger.info(f"Playback confirmed for {target_name}")
+                return
+            time.sleep(self.cfg.timings.confirmation_sleep_s)
+        self._failover(metrics, target_name, "play_not_confirmed")
     
     def _needs_adduser(self, target: DeviceProfile) -> bool:
         """Always attempt addUser for all devices (generic approach)"""
@@ -172,6 +189,10 @@ class AlarmPlaybackEngine:
                 f"Device '{target_name}' has failed multiple times. "
                 f"Circuit breaker is open. The device may need manual authentication or troubleshooting."
             )
+        elif reason == "play_not_confirmed":
+            error_msg = (
+                f"Spotify accepted the play command for '{target_name}', but music never started."
+            )
         else:
             error_msg = (
                 f"Alarm playback failed for '{target_name}' (reason: {reason}). "
@@ -186,7 +207,7 @@ class AlarmPlaybackEngine:
         )
         logger.error("Error details: %s", error_msg)
         
-        raise RuntimeError(
+        raise AlarmFailedError(
             f"Alarm playback failed (reason={reason}) and no fallback is available. {error_msg}"
         )
     
@@ -262,31 +283,7 @@ class AlarmPlaybackEngine:
                     if metrics.play_ms > 1000:
                         logger.warning(f"Play phase took {metrics.play_ms}ms (expected <1000ms) - network may be slow")
                     
-                    # Confirm playback started (like other paths do)
-                    confirm_s = self._playback_confirm_deadline_s()
-                    logger.info(
-                        f"Playback started, confirming is_playing within {confirm_s:.1f}s..."
-                    )
-                    confirmation_deadline = time.time() + confirm_s
-                    playback_confirmed = False
-                    
-                    while time.time() < confirmation_deadline:
-                        try:
-                            if verify_device_ready(self.api, cloud_device.id, timeout_s=self.cfg.timings.verify_device_ready_timeout_s):
-                                logger.info(f"Playback confirmed for {target_name}")
-                                playback_confirmed = True
-                                break
-                            time.sleep(self.cfg.timings.confirmation_sleep_s)
-                        except Exception as e:
-                            logger.warning(f"Confirmation check failed: {e}")
-                            time.sleep(self.cfg.timings.confirmation_sleep_s)
-                    
-                    if not playback_confirmed:
-                        logger.warning(
-                            f"Playback not confirmed by T+{confirm_s:.1f}s for {target_name} "
-                            "- but continuing as device may still be starting"
-                        )
-                    
+                    self._require_playback(metrics, cloud_device.id, target_name)
                     
                     # Success via Web API
                     metrics.branch = "webapi_direct"
@@ -296,6 +293,8 @@ class AlarmPlaybackEngine:
                 else:
                     logger.info(f"Device {target_name} not available via Web API, proceeding with local discovery")
                     
+            except AlarmFailedError:
+                raise
             except Exception as e:
                 logger.warning(f"Web API check failed for {target_name}: {e}, proceeding with local discovery")
             
@@ -410,30 +409,7 @@ class AlarmPlaybackEngine:
                             metrics.play_ms = int((time.time() - play_start) * 1000)
                             log_phase_end(logger, "play", target_name, metrics.play_ms, True)
                             
-                            confirm_s = self._playback_confirm_deadline_s()
-                            logger.info(
-                                f"Playback started, confirming is_playing within {confirm_s:.1f}s..."
-                            )
-                            confirmation_deadline = time.time() + confirm_s
-                            
-                            while time.time() < confirmation_deadline:
-                                try:
-                                    if verify_device_ready(
-                                        self.api,
-                                        cloud_device.id,
-                                        timeout_s=self.cfg.timings.verify_device_ready_timeout_s,
-                                    ):
-                                        logger.info(f"Playback confirmed for {target_name}")
-                                        break
-                                    time.sleep(0.2)
-                                except Exception as e:
-                                    logger.warning(f"Confirmation check failed: {e}")
-                                    time.sleep(0.2)
-                            else:
-                                logger.error(
-                                    f"Playback not confirmed within {confirm_s:.1f}s for {target_name}"
-                                )
-                                return self._failover(metrics, target_name, "play_not_confirmed_t2")
+                            self._require_playback(metrics, cloud_device.id, target_name)
                             
                             metrics.branch = "primary_ip_wakeup"
                             metrics.cloud_visible_ms = int((time.time() - total_start_time) * 1000)
@@ -443,6 +419,8 @@ class AlarmPlaybackEngine:
                             
                             logger.info(f"Successfully completed alarm playback for {target_name} via IP wake-up")
                             return metrics
+                except AlarmFailedError:
+                    raise
                 except Exception as e:
                     logger.debug(f"Generic IP wake-up failed for {target_name}: {e}")
                     log_phase_end(logger, "ip_wakeup", target_name, int((time.time() - ip_wakeup_start) * 1000), False)
@@ -473,48 +451,18 @@ class AlarmPlaybackEngine:
             except Exception as e:
                 logger.warning(f"Token refresh before addUser failed (non-fatal): {e}")
             
-            access_token = self.api.token_manager.get_access_token()
-            
-            # Verify token is not empty
-            if not access_token or len(access_token.strip()) == 0:
-                logger.error(f"Invalid or empty access token for {target_name}")
-                raise ValueError("Access token is invalid or empty")
-            
-            logger.debug(f"Using access token for addUser (length: {len(access_token)})")
-            
-            # Try access_token mode first (more reliable for most devices)
-            creds = {
-                "userName": "alarm_user",
-                "accessToken": access_token,
-                "tokenType": "accesstoken"
-            }
-            
-            auth_ok = add_user(
-                discovery_result.ip, 
-                discovery_result.port,
-                discovery_result.cpath, 
-                "access_token",  # Force access_token mode for all devices
-                creds, 
-                timeout_s=self.cfg.timings.adduser_timeout_s
-            )
-            
-            # If access_token failed, try blob_clientKey mode as fallback
-            if not auth_ok:
-                logger.info(f"access_token mode failed for {target_name}, trying blob_clientKey mode...")
-                from alarm_playback.adapters.adduser_spotifywebapipython import create_credential_provider
-                provider = create_credential_provider(self.api._get_client(), "generic")
-                try:
-                    blob_creds = provider.get_blob_clientkey_creds()
-                    auth_ok = add_user(
-                        discovery_result.ip, 
-                        discovery_result.port,
-                        discovery_result.cpath, 
-                        "blob_clientKey",
-                        blob_creds, 
-                        timeout_s=self.cfg.timings.adduser_timeout_s
-                    )
-                except Exception as e:
-                    logger.debug(f"blob_clientKey mode also failed: {e}")
+            if can_sign_in_speakers():
+                auth_ok = add_user(
+                    discovery_result.ip,
+                    discovery_result.port,
+                    discovery_result.cpath,
+                    "access_token",
+                    self.api.speaker_login_creds(),
+                    timeout_s=self.cfg.timings.adduser_timeout_s
+                )
+            else:
+                logger.warning(f"Cannot sign {target_name} in: reconnect Spotify to grant the streaming permission")
+                auth_ok = False
             
             metrics.adduser_ms = int((time.time() - adduser_start) * 1000)
             
@@ -584,26 +532,7 @@ class AlarmPlaybackEngine:
                         metrics.play_ms = int((time.time() - play_start) * 1000)
                         log_phase_end(logger, "play", target_name, metrics.play_ms, True)
                         
-                        # Confirm playback (is_playing can lag after start on Connect)
-                        confirm_s = self._playback_confirm_deadline_s()
-                        logger.info(
-                            f"Playback started, confirming is_playing within {confirm_s:.1f}s..."
-                        )
-                        confirmation_deadline = time.time() + confirm_s
-                        while time.time() < confirmation_deadline:
-                            try:
-                                if verify_device_ready(self.api, cloud_device.id, timeout_s=self.cfg.timings.verify_device_ready_timeout_s):
-                                    logger.info(f"Playback confirmed for {target_name}")
-                                    break
-                                time.sleep(self.cfg.timings.confirmation_sleep_s)
-                            except Exception as e:
-                                logger.warning(f"Confirmation check failed: {e}")
-                                time.sleep(self.cfg.timings.confirmation_sleep_s)
-                        else:
-                            logger.error(
-                                f"Playback not confirmed within {confirm_s:.1f}s for {target_name}"
-                            )
-                            return self._failover(metrics, target_name, "play_not_confirmed_t2")
+                        self._require_playback(metrics, cloud_device.id, target_name)
                         
                         metrics.branch = "primary_adduser_immediate"
                         self._record_success(target_name)
@@ -612,6 +541,8 @@ class AlarmPlaybackEngine:
                     else:
                         device_names = [d.name for d in devices] if devices else []
                         logger.info(f"Device not yet visible after initial wait (available: {device_names}), continuing to poll...")
+                except AlarmFailedError:
+                    raise
                 except Exception as e:
                     logger.debug(f"Quick check after addUser failed (non-fatal): {e}")
             
@@ -754,26 +685,7 @@ class AlarmPlaybackEngine:
             metrics.play_ms = int((time.time() - play_start) * 1000)
             log_phase_end(logger, "play", target_name, metrics.play_ms, True)
             
-            confirm_s = self._playback_confirm_deadline_s()
-            logger.info(
-                f"Playback started, confirming is_playing within {confirm_s:.1f}s..."
-            )
-            confirmation_deadline = time.time() + confirm_s
-            
-            while time.time() < confirmation_deadline:
-                try:
-                    if verify_device_ready(self.api, cloud_device.id, timeout_s=self.cfg.timings.verify_device_ready_timeout_s):
-                        logger.info(f"Playback confirmed for {target_name}")
-                        break
-                    time.sleep(self.cfg.timings.confirmation_sleep_s)
-                except Exception as e:
-                    logger.warning(f"Confirmation check failed: {e}")
-                    time.sleep(self.cfg.timings.confirmation_sleep_s)
-            else:
-                logger.error(
-                    f"Playback not confirmed within {confirm_s:.1f}s for {target_name}"
-                )
-                return self._failover(metrics, target_name, "play_not_confirmed_t2")
+            self._require_playback(metrics, cloud_device.id, target_name)
 
             metrics.branch = "primary"
             
@@ -786,9 +698,8 @@ class AlarmPlaybackEngine:
             log_error(logger, target_name, e)
             self._record_failure(target_name)
             
-            # Check if exception is already from _failover() to avoid double-wrapping
-            if "Alarm playback failed and no fallback succeeded" in str(e):
-                # Already in failover, just re-raise
+            # Already reported by _failover()
+            if isinstance(e, AlarmFailedError):
                 raise
             
             # Try failover

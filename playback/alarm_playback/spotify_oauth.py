@@ -21,7 +21,14 @@ from typing import Any, Dict, Optional
 import requests
 from spotipy.oauth2 import SpotifyOAuth, SpotifyOauthError
 
-from alarm_playback.token_storage import SPOTIFY_OAUTH_SCOPE, TOKEN_FILE_PATH, token_file_lock
+from alarm_playback.token_storage import (
+    SPOTIFY_AUTHORIZE_SCOPE,
+    SPOTIFY_OAUTH_SCOPE,
+    TOKEN_FILE_PATH,
+    normalize_scope,
+    read_token_scope,
+    token_file_lock,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -96,6 +103,13 @@ class SpotifyOAuthPKCE(SpotifyOAuth):
             base64.urlsafe_b64encode(digest).decode("utf-8").replace("=", "")
         )
 
+    def _add_custom_values_to_token_info(self, token_info):
+        """Record the scope Spotify granted; spotipy would record the scope we asked for."""
+        granted = token_info.get("scope") or read_token_scope()
+        token_info = super()._add_custom_values_to_token_info(token_info)
+        token_info["scope"] = normalize_scope(granted)
+        return token_info
+
     def get_authorize_url(self, state=None):
         self._generate_pkce_pair()
         oauth_state = state if state is not None else secrets.token_urlsafe(16)
@@ -109,8 +123,7 @@ class SpotifyOAuthPKCE(SpotifyOAuth):
             "code_challenge": self.code_challenge,
             "state": oauth_state,
         }
-        if self.scope:
-            payload["scope"] = self.scope
+        payload["scope"] = SPOTIFY_AUTHORIZE_SCOPE
         if self.show_dialog:
             payload["show_dialog"] = True
 

@@ -142,7 +142,7 @@ def adduser(ctx, device_name, mode, ip, port, cpath):
         if mode == "blob_clientKey":
             creds = provider.get_blob_clientkey_creds()
         else:
-            creds = provider.get_access_token_creds()
+            creds = api.speaker_login_creds()
         
         # Test addUser
         success = add_user(ip, port, cpath, mode, creds, timeout_s=2.5)

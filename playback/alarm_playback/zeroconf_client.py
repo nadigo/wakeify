@@ -94,14 +94,16 @@ def get_info(ip: str, port: int, cpath: str, timeout_s: float = 1.5) -> bool:
         return False
 
 
-@retry(
-    stop=stop_after_attempt(2),
-    wait=wait_exponential(multiplier=1, min=1, max=5),
-    retry=retry_if_exception_type((requests.exceptions.ConnectionError, requests.exceptions.Timeout))
-)
+# "OK" in the JSON body of a Zeroconf reply. Errors also arrive as HTTP 200.
+ZEROCONF_STATUS_OK = 101
+
+
 def add_user(ip: str, port: int, cpath: str, mode: str, creds: Dict[str, Any], timeout_s: float = 2.5) -> bool:
     """
-    POST to addUser endpoint to authenticate with device.
+    Sign a speaker in to Spotify via its addUser endpoint.
+    
+    Sent once, without retries: some speakers restart their Spotify service on a
+    login they cannot handle, so repeating it would keep them offline.
     
     Args:
         ip: Device IP address
@@ -112,67 +114,58 @@ def add_user(ip: str, port: int, cpath: str, mode: str, creds: Dict[str, Any], t
         timeout_s: Request timeout in seconds
         
     Returns:
-        True if authentication succeeds, False otherwise
+        True if the speaker accepted the login, False otherwise
     """
-    session = _http_session()
-    cpath_normalized = _normalize_cpath(cpath)
-    url = f"http://{ip}:{port}{cpath_normalized}/"
-    params = {"action": "addUser"}
+    url = f"http://{ip}:{port}{_normalize_cpath(cpath)}/"
     
-    # Prepare payload based on mode
     if mode == "blob_clientKey":
-        payload = {
-            "userName": creds["userName"],
+        login = {
             "blob": creds["blob"],
             "clientKey": creds["clientKey"],
-            "tokenType": creds["tokenType"]
+            "tokenType": creds["tokenType"],
         }
     elif mode == "access_token":
-        payload = {
-            "tokenType": "accesstoken",
-            "accessToken": creds["accessToken"]
-        }
+        login = {"blob": creds["accessToken"], "clientKey": "", "tokenType": "accesstoken"}
     else:
         logger.error(f"Invalid addUser mode: {mode}")
         return False
     
-    logger.debug(f"POST {url} with params {params} and payload {payload}")
+    # The action goes in the form body; speakers reject it in the query string of a POST
+    payload = {
+        "action": "addUser",
+        "userName": creds["userName"],
+        "loginId": "",
+        "deviceName": "Wakeify",
+        "deviceId": "wakeify",
+        **login,
+    }
     
     try:
-        # Try JSON first (modern devices)
-        response = session.post(url, params=params, json=payload, timeout=timeout_s)
-        logger.debug(f"addUser JSON response: {response.status_code}")
-        
-        if response.status_code == 200:
-            logger.info(f"Successfully authenticated with device {ip}:{port} using JSON")
-            return True
-        
-        # If 415 (Unsupported Media Type), try form-encoded data (some devices don't accept JSON format)
-        if response.status_code == 415:
-            logger.debug("Device returned 415 for JSON, trying form-encoded data")
-            try:
-                response = session.post(url, params=params, data=payload, timeout=timeout_s)
-                logger.debug(f"addUser form-encoded response: {response.status_code}")
-                
-                if response.status_code == 200:
-                    logger.info(f"Successfully authenticated with device {ip}:{port} using form-encoded data")
-                    return True
-            except Exception as e:
-                logger.debug(f"Form-encoded addUser also failed: {e}")
-        
-        # If still failed, log the error
-        logger.warning(f"addUser failed on {ip}:{port}: status {response.status_code}, response: {response.text}")
+        response = requests.post(url, data=payload, timeout=timeout_s)
+    except requests.exceptions.RequestException as e:
+        logger.warning(f"addUser request to {ip}:{port} failed: {e}")
         return False
-            
-    except requests.exceptions.ConnectionError as e:
-        logger.warning(f"Connection failed to {ip}:{port}: {e}")
+    
+    if response.status_code != 200:
+        logger.warning(f"addUser failed on {ip}:{port}: HTTP {response.status_code}")
         return False
-    except requests.exceptions.Timeout as e:
-        logger.warning(f"Timeout connecting to {ip}:{port}: {e}")
+    
+    try:
+        reply = response.json()
+        status = reply.get("status")
+    except (ValueError, AttributeError):
+        logger.warning(f"addUser on {ip}:{port} returned an unreadable reply")
         return False
-    except Exception as e:
-        logger.error(f"Unexpected error calling addUser on {ip}:{port}: {e}")
+    
+    if status != ZEROCONF_STATUS_OK:
+        logger.warning(
+            f"Speaker {ip}:{port} rejected the Spotify login: {reply.get('statusString')} "
+            f"(status={status}, spotifyError={reply.get('spotifyError')})"
+        )
         return False
+    
+    logger.info(f"Speaker {ip}:{port} accepted the Spotify login")
+    return True
 
 
 def check_device_health(ip: str, port: int, cpath: str, timeout_s: float = 1.0) -> Dict[str, Any]:

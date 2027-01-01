@@ -21,7 +21,7 @@ from alarm_playback.config import SpotifyAuth
 from alarm_playback.models import CloudDevice
 from alarm_playback.spotify_api import SpotifyApiWrapper, TokenManager
 from alarm_playback.spotify_oauth import get_spotify_oauth, reset_spotify_oauth_singleton
-from alarm_playback.token_storage import SPOTIFY_OAUTH_SCOPE, TOKEN_FILE_PATH, token_file_lock
+from alarm_playback.token_storage import TOKEN_FILE_PATH, normalize_scope, token_file_lock
 
 logger = logging.getLogger(__name__)
 
@@ -37,7 +37,7 @@ def _normalize_token_for_save(token: Dict[str, Any]) -> Dict[str, Any]:
     token = dict(token)
     if not token.get("expires_at") and token.get("expires_in") is not None:
         token["expires_at"] = time.time() + int(token["expires_in"])
-    token["scope"] = SPOTIFY_OAUTH_SCOPE
+    token["scope"] = normalize_scope(token.get("scope"))
     return token
 
 

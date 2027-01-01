@@ -17,7 +17,7 @@ from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_ex
 
 from alarm_playback.config import SpotifyAuth
 from alarm_playback.models import CloudDevice
-from alarm_playback.token_storage import SPOTIFY_OAUTH_SCOPE, TOKEN_FILE_PATH, token_file_lock
+from alarm_playback.token_storage import TOKEN_FILE_PATH, normalize_scope, token_file_lock
 
 logger = logging.getLogger(__name__)
 
@@ -28,7 +28,7 @@ def _normalize_token_for_save(token_info: Dict[str, Any]) -> Dict[str, Any]:
     if not out.get("expires_at") and out.get("expires_in") is not None:
         out["expires_at"] = time.time() + int(out["expires_in"])
     # Keep a canonical scope string in cache so all app components validate consistently.
-    out["scope"] = SPOTIFY_OAUTH_SCOPE
+    out["scope"] = normalize_scope(out.get("scope"))
     return out
 
 
@@ -265,6 +265,13 @@ class SpotifyApiWrapper:
             self._client_token = access_token
             self._last_validation_ts = 0.0
         return self._spotify
+
+    def speaker_login_creds(self) -> Dict[str, str]:
+        """Credentials for signing a speaker in to this Spotify account (Zeroconf addUser)."""
+        return {
+            "userName": self._get_client().current_user()["id"],
+            "accessToken": self.token_manager.get_access_token(),
+        }
 
     def _reset_client(self, invalidate_cache: bool = False) -> None:
         """Drop cached Spotify client safely."""

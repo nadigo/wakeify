@@ -37,20 +37,3 @@ class CredentialProvider:
             "clientKey": "stub_clientKey", 
             "tokenType": "blob_clientKey"
         }
-    
-    def get_access_token_creds(self) -> dict:
-        """Get access_token credentials."""
-        try:
-            access_token = self.client._auth_manager.get_access_token()
-            return {
-                "tokenType": "accesstoken",
-                "accessToken": access_token
-            }
-        except Exception as e:
-            logger.error(f"Failed to get access token: {e}")
-            return {
-                "tokenType": "accesstoken",
-                "accessToken": ""
-            }
-
-

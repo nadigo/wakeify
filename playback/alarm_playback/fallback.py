@@ -6,15 +6,17 @@ import logging
 import subprocess
 import threading
 import time
-from typing import Optional
+from typing import List, Optional
 
 import requests
 
-from .zeroconf_client import get_info
+from .spotify_service import get_api_wrapper
+from .token_storage import can_sign_in_speakers
+from .zeroconf_client import add_user, get_info
 
 logger = logging.getLogger(__name__)
 
-__all__ = ("_wake_device_via_ip", "_mdns_auth_user_registration")
+__all__ = ("_wake_device_via_ip", "sign_in_speaker")
 
 
 def _wake_device_via_ip(device_ip: str, device_port: int, device_cpath: Optional[str], device_name: str) -> bool:
@@ -75,56 +77,13 @@ def _wake_device_via_ip(device_ip: str, device_port: int, device_cpath: Optional
     return False
 
 
-def _mdns_auth_user_registration(target_ip: str, device_name: str) -> None:
-    """Trigger Zeroconf auth flows that mirror the Spotify app's behaviour."""
-    from alarm_playback.discovery import mdns_discover_connect
-    from alarm_playback.spotify_api import SpotifyApiWrapper, TokenManager
-    from alarm_playback.config import SpotifyAuth
-    from alarm_playback.zeroconf_client import add_user
-
-    logger.debug("Running mDNS auth registration for %s (%s)", device_name, target_ip)
-
-    try:
-        discovery = mdns_discover_connect(device_name, timeout_s=2.0)
-    except Exception as exc:  # pragma: no cover - diagnostic only
-        logger.debug("Discovery failed for %s: %s", device_name, exc)
-        discovery = None
-
-    if discovery and discovery.is_complete:
-        try:
-            token_manager = TokenManager(SpotifyAuth.from_env())
-            spotify_api = SpotifyApiWrapper(token_manager)
-            access_token = spotify_api.token_manager.get_access_token()
-            creds = {"accessToken": access_token}
-            if add_user(discovery.ip, discovery.port, discovery.cpath, "access_token", creds, timeout_s=2.5):
-                logger.info("addUser completed for %s", device_name)
-                return
-        except Exception as exc:  # pragma: no cover - diagnostic only
-            logger.debug("addUser via access token failed for %s: %s", device_name, exc)
-
-    # Fire mDNS queries for Spotify auth services as a best-effort fallback.
-    for service in ("_spotify-connect._tcp.local", "_spotify-user._tcp.local", "_spotify-auth._tcp.local"):
-        try:
-            subprocess.run(
-                ["avahi-browse", "-t", service, "--resolve", "--terminate"],
-                capture_output=True,
-                text=True,
-                timeout=3,
-            )
-            time.sleep(0.5)
-        except Exception:  # pragma: no cover
-            pass
-
-    # Hit common Spotify Connect ports to wake embedded web servers.
-    for port in (4070, 4071, 4072, 8080, 8081):
-        try:
-            subprocess.run(
-                ["curl", "-s", "--connect-timeout", "2", f"http://{target_ip}:{port}/"],
-                capture_output=True,
-                text=True,
-                timeout=3,
-            )
-        except Exception:  # pragma: no cover
-            pass
-
-    logger.debug("Completed mDNS auth stimulation for %s", device_name)
+def sign_in_speaker(ip: str, port: int, cpath: Optional[str], device_name: str, known_names: List[str]) -> bool:
+    """Sign the speaker in to Spotify if the account cannot already see it."""
+    api = get_api_wrapper()
+    names = {name.lower().strip() for name in [device_name, *known_names] if name}
+    if any((d.name or "").lower().strip() in names for d in api.get_devices(force_refresh=True)):
+        return True
+    if not can_sign_in_speakers():
+        logger.warning("Cannot sign %s in: reconnect Spotify to grant the streaming permission", device_name)
+        return False
+    return add_user(ip, port, cpath or "", "access_token", api.speaker_login_creds(), timeout_s=5.0)
